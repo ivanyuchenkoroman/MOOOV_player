@@ -1097,7 +1097,8 @@ class NoteBubble(QtWidgets.QFrame):
         self.edit.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.edit.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
         self.edit.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.edit.setPlaceholderText("Type a comment…")
+        self.edit.setPlaceholderText("Type a comment…  Drop or paste an image to attach it")
+        self.edit.setAcceptDrops(False)
         self.edit.setStyleSheet(f"background: transparent; border: none; padding: 0; color: {ui.TEXT}; font-size: 14px;")
         self.edit.document().setDocumentMargin(1)
         key = f"<span style='color:{ui.TEXT}; font-weight:600'>{{}}</span>"
@@ -3331,6 +3332,7 @@ class NoteCard(QtWidgets.QFrame):
         self.edit = QtWidgets.QTextEdit()
         self.edit.setAcceptRichText(False)
         self.edit.setPlaceholderText("Type a comment…  Enter to finish, Shift+Enter for new line")
+        self.edit.setAcceptDrops(False)
         self.edit.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self.edit.setStyleSheet(f"background:{ui.SURFACE}; border:none; padding:2px; color:{ui.TEXT};")
         self.edit.setFocusPolicy(QtCore.Qt.ClickFocus)
@@ -4163,10 +4165,13 @@ class Player(QtWidgets.QMainWindow):
         return self.drop.side_at(e.position() - QtCore.QPointF(r.topLeft()))
 
     def _ref_drop(self, e):
-        """С инструментом Image картинку, брошенную на кадр, кладём референсом, без меню Open/Timeline."""
+        """С инструментом Image — или пока пишется комментарий — картинку, брошенную в окно,
+        кладём референсом, без меню Open/Timeline."""
         paths = self._drop_paths(e)
-        return (self.viewer.tool == "image" and self.viewer.img is not None and len(paths) == 1
-                and os.path.splitext(paths[0])[1].lower() in IMG_EXT | {".gif"})
+        one_img = len(paths) == 1 and os.path.splitext(paths[0])[1].lower() in IMG_EXT | {".gif"}
+        if self.commenting_note() is not None:
+            return one_img or (not paths and e.mimeData().hasImage())
+        return self.viewer.tool == "image" and self.viewer.img is not None and one_img
 
     def _accept_drop(self, e):
         """Строку из своего плейлиста — копией (иначе список её удалит), файлы из Проводника — как предложено."""
@@ -4185,7 +4190,7 @@ class Player(QtWidgets.QMainWindow):
 
     def dragEnterEvent(self, e):
         paths = self._drop_paths(e)
-        if not paths:
+        if not paths and not self._ref_drop(e):
             return
         self._accept_drop(e)
         if self._ref_drop(e):
@@ -4230,7 +4235,7 @@ class Player(QtWidgets.QMainWindow):
         self.drop.hide()
         self.timeline.set_drop_hint(None)
         paths = self._drop_paths(e)
-        if not paths:
+        if not paths and not self._ref_drop(e):
             return
         self._accept_drop(e)
         if not self._ref_drop(e) and (pt := self._over_timeline(e)) is not None:
@@ -4241,9 +4246,15 @@ class Player(QtWidgets.QMainWindow):
                 QtCore.QTimer.singleShot(0, lambda: self.edit_paths(paths, kind == "start"))
             return
         if self._ref_drop(e):
-            img = self.load_ref(paths[0])
-            pos = self.viewer._norm(self.viewer.mapFrom(self, e.position().toPoint()).toPointF())
-            if img is not None:
+            img = self.load_ref(paths[0]) if paths else QtGui.QImage(e.mimeData().imageData())
+            vp = self.viewer.mapFrom(self, e.position().toPoint())
+            pos = self.viewer._norm(vp.toPointF()) if self.viewer.rect().contains(vp) else None
+            note = self.commenting_note()
+            if img is None or img.isNull():
+                return
+            if note is not None:  # пишется комментарий — картинка в него, даже если бросили на панель или пузырь
+                QtCore.QTimer.singleShot(0, lambda: self.add_image_to_note(note, img, pos))
+            else:
                 QtCore.QTimer.singleShot(0, lambda: self.add_ref_image(pos, img))
             return
         side = self._drop_side(e)
@@ -5026,6 +5037,13 @@ class Player(QtWidgets.QMainWindow):
 
     def eventFilter(self, obj, e):
         t = e.type()
+        if (t == QtCore.QEvent.KeyPress and e.matches(QtGui.QKeySequence.Paste)
+                and isinstance(QtWidgets.QApplication.focusWidget(), QtWidgets.QTextEdit)
+                and (note := self.commenting_note()) is not None):
+            img = self.clipboard_image(self.load_ref)
+            if img is not None:
+                self.add_image_to_note(note, img)
+                return True
         if (t in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride) and e.key() == QtCore.Qt.Key_Space
                 and not e.modifiers() & ~QtCore.Qt.KeypadModifier
                 and QtWidgets.QApplication.activeWindow() is self
@@ -5346,7 +5364,61 @@ class Player(QtWidgets.QMainWindow):
         for k, b in self.tool_btns.items():
             b.setChecked(k == "image")
 
+    def commenting_note(self):
+        """Комментарий, который сейчас пишут: в пузыре на кадре или в карточке панели. Иначе None."""
+        b = self.viewer.bubble
+        if b.note is not None and b.isVisible():
+            return b.note
+        return next((c.note for c in self.cards.values() if c.editing), None)
+
+    def add_image_to_note(self, note, img, pos=None):
+        """Картинка-референс прямо в комментарий, который пишется; ввод текста продолжается."""
+        if not self.store or note not in self.store.notes or self.viewer.img is None:
+            return
+        if note.frame != self.frame:
+            self.goto(note.frame)
+        fr = self.viewer.img
+        if pos is None:  # не на кадр — в центр, каждая следующая картинка чуть ниже-правее, не стопкой
+            k = sum(1 for x in note.strokes if x.tool == "image")
+            pos = [0.5 + 0.05 * (k % 5), 0.5 + 0.06 * (k % 5)]
+        s = ann.image_stroke(img, pos, (fr.width(), fr.height()))
+        s.alpha = self.viewer.alpha
+        note.strokes.append(s)
+        self.active = note
+        self.edit_log.append(("draw",))
+        card_edit = any(c.editing and c.note is note for c in self.cards.values())
+        self.notes_changed()
+        self.viewer.sel_img = s
+        self.viewer.update()
+        if card_edit and note.id in self.cards:  # карточки пересобрались — снова в режим ввода
+            c = self.cards[note.id]
+            c.set_selected(True)
+            QtCore.QTimer.singleShot(0, c.start_edit)
+        elif self.viewer.bubble.note is note:
+            self.viewer.bubble.edit.setFocus()
+        self.statusBar().showMessage("Image attached to the comment. Use the Image tool to move, scale or rotate it", 3500)
+
+    @staticmethod
+    def clipboard_image(load_ref):
+        md = QtWidgets.QApplication.clipboard().mimeData()
+        if md.hasImage():
+            img = QtGui.QImage(md.imageData())
+            return None if img.isNull() else img
+        if md.hasUrls():
+            for u in md.urls():
+                if u.isLocalFile() and os.path.splitext(u.toLocalFile())[1].lower() in IMG_EXT | {".gif"}:
+                    img = load_ref(u.toLocalFile())
+                    if img is not None and not img.isNull():
+                        return img
+        return None
+
     def paste_ref_image(self):
+        note = self.commenting_note()
+        if note is not None:
+            img = self.clipboard_image(self.load_ref)
+            if img is not None:
+                self.add_image_to_note(note, img)
+                return
         md = QtWidgets.QApplication.clipboard().mimeData()
         img = None
         if md.hasImage():
