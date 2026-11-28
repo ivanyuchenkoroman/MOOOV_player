@@ -1053,12 +1053,29 @@ def notes_html(md):
     return "".join(out)
 
 
+def trash_button(tip):
+    """Маленькая корзина для угла комментария: тусклая, на наведении — красная."""
+    b = QtWidgets.QToolButton()
+    b.setIcon(ui.icon("trash", ui.DIM))
+    b.setIconSize(QtCore.QSize(15, 15))
+    b.setFixedSize(22, 22)
+    b.setToolTip(tip)
+    b.setFocusPolicy(QtCore.Qt.NoFocus)  # клик не уводит фокус из текста — правка не закрывается раньше времени
+    b.setCursor(QtCore.Qt.PointingHandCursor)
+    b.setStyleSheet("QToolButton { background: transparent; border: none; border-radius: 6px; }"
+                    " QToolButton:hover { background: rgba(255,80,80,0.18); }")
+    b.enterEvent = lambda e, b=b: b.setIcon(ui.icon("trash", "#ff6b6b"))
+    b.leaveEvent = lambda e, b=b: b.setIcon(ui.icon("trash", ui.DIM))
+    return b
+
+
 class NoteBubble(QtWidgets.QFrame):
     """Редактор комментария прямо на кадре, у его номера.
     Enter — сохранить, Shift+Enter — новая строка, Esc — отменить правку."""
     changed = QtCore.Signal(object)
     done = QtCore.Signal(object)
     entered = QtCore.Signal(object)  # закончили Enter-ом — комментарий готов, новые штрихи уже не в него
+    delete_req = QtCore.Signal(object)  # корзина в углу — удалить комментарий целиком
     W = 300
 
     def __init__(self, parent):
@@ -1088,7 +1105,14 @@ class NoteBubble(QtWidgets.QFrame):
             f"{key.format(k)} {t}" for k, t in (("Enter", "save"), ("Shift+Enter", "new line"), ("Esc", "cancel"))))
         self.hint.setTextFormat(QtCore.Qt.RichText)
         self.hint.setStyleSheet(f"color:{ui.DIM}; font-size:11px;")
-        for w in (self.head, self.edit, self.hint):
+        top = QtWidgets.QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.addWidget(self.head, 1)
+        self.trash = trash_button("Delete this comment")
+        self.trash.clicked.connect(self._delete)
+        top.addWidget(self.trash, 0, QtCore.Qt.AlignTop)
+        v.addLayout(top)
+        for w in (self.edit, self.hint):
             v.addWidget(w)
         self.setFixedWidth(self.W)
         self.edit.installEventFilter(self)
@@ -1108,6 +1132,14 @@ class NoteBubble(QtWidgets.QFrame):
         self._fit()
         self.edit.setFocus()
         self.edit.moveCursor(QtGui.QTextCursor.End)
+
+    def _delete(self):
+        n = self.note
+        if n is None:
+            return
+        self.note = None
+        self.hide()
+        self.delete_req.emit(n)
 
     def _fit(self):
         doc = self.edit.document()
@@ -1148,6 +1180,31 @@ class NoteBubble(QtWidgets.QFrame):
             elif e.type() == QtCore.QEvent.FocusOut:
                 self.close_edit()
         return False
+
+
+_ROT_CURSOR = None
+
+
+def rotate_cursor():
+    """Курсор «повернуть»: дуга со стрелкой, светлая с тёмной обводкой — видна на любом кадре."""
+    global _ROT_CURSOR
+    if _ROT_CURSOR is None:
+        sc = 2
+        pm = QtGui.QPixmap(24 * sc, 24 * sc)
+        pm.fill(QtCore.Qt.transparent)
+        pm.setDevicePixelRatio(sc)
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        p.translate(3, 3)
+        for col, w in (("#000000", 4.2), ("#ffffff", 1.8)):
+            p.setPen(QtGui.QPen(QtGui.QColor(col), w, QtCore.Qt.SolidLine, QtCore.Qt.RoundCap, QtCore.Qt.RoundJoin))
+            p.setBrush(QtCore.Qt.NoBrush)
+            p.drawArc(QtCore.QRectF(2.5, 2.5, 13, 13), 100 * 16, 250 * 16)
+            p.drawLine(QtCore.QPointF(7.9, 2.6), QtCore.QPointF(11.4, 0.4))
+            p.drawLine(QtCore.QPointF(7.9, 2.6), QtCore.QPointF(11.0, 5.6))
+        p.end()
+        _ROT_CURSOR = QtGui.QCursor(pm, 12, 12)
+    return _ROT_CURSOR
 
 
 STICKER_EXT = (".svg", ".png", ".webp", ".jpg", ".jpeg")
@@ -1601,7 +1658,7 @@ class Viewer(QOpenGLWidget):
     def _stroke_hit(self, s, t, pos):
         """Задевает ли кружок ластика в pos штрих s (на кадре в рамке t)."""
         if s.tool == "image":
-            return ann.image_rect(s, t).adjusted(-self.ERASE_R, -self.ERASE_R, self.ERASE_R, self.ERASE_R).contains(pos)
+            return ann.image_contains(s, t, pos, self.ERASE_R)
         pts = [ann._map(t, q) for q in s.pts]
         if not pts:
             return False
@@ -1637,19 +1694,26 @@ class Viewer(QOpenGLWidget):
                 if self._stroke_hit(s, t, pos):
                     self.erased.emit(note, s)
 
+    ROTATE_R = 24  # за ручкой угла, снаружи картинки — зона поворота
+
     def _img_hit(self, pos):
-        """('scale', нота, штрих, индекс угла) | ('move', нота, штрих, None) | None."""
+        """('scale'|'rotate', нота, штрих, индекс угла) | ('move', нота, штрих, None) | None."""
         if self.img is None:
             return None
         t = self._target()
         here = self.images_here()
-        for n, s in here:  # сначала ручки выбранной
+        for n, s in here:  # сначала ручки выбранной: на самом углу — масштаб, чуть снаружи — поворот
             if s is self.sel_img:
-                for k, c in enumerate(self._corners(ann.image_rect(s, t))):
+                cs = ann.image_corners(s, t)
+                for k, c in enumerate(cs):
                     if QtCore.QLineF(c, pos).length() <= self.HANDLE + 4:
                         return ("scale", n, s, k)
+                if not ann.image_contains(s, t, pos):
+                    for k, c in enumerate(cs):
+                        if QtCore.QLineF(c, pos).length() <= self.ROTATE_R:
+                            return ("rotate", n, s, k)
         for n, s in reversed(here):
-            if ann.image_rect(s, t).contains(pos):
+            if ann.image_contains(s, t, pos):
                 return ("move", n, s, None)
         return None
 
@@ -1657,7 +1721,7 @@ class Viewer(QOpenGLWidget):
     def _corners(r):
         return [r.topLeft(), r.topRight(), r.bottomRight(), r.bottomLeft()]
 
-    def _drag_image(self, pos):
+    def _drag_image(self, pos, snap=False):
         mode, n, s, k, start, orig = self._img_drag
         t = self._target()
         (x0, y0), (x1, y1) = orig
@@ -1666,36 +1730,55 @@ class Viewer(QOpenGLWidget):
             dy = (pos.y() - start.y()) / t.height()
             s.pts = [[x0 + dx, y0 + dy], [x1 + dx, y1 + dy]]
             return
-        # масштаб за угол k, противоположный угол стоит на месте, пропорции сохраняются
-        xs, ys = (x0, x1, x1, x0), (y0, y0, y1, y1)
-        ax, ay = xs[(k + 2) % 4], ys[(k + 2) % 4]
-        ap = QtCore.QPointF(t.x() + ax * t.width(), t.y() + ay * t.height())
+        cx, cy = t.x() + (x0 + x1) / 2 * t.width(), t.y() + (y0 + y1) / 2 * t.height()
+        a0 = self._img_angle0
+        if mode == "rotate":  # вокруг центра; Shift — шагами по 15°
+            d = math.degrees(math.atan2(pos.y() - cy, pos.x() - cx) - math.atan2(start.y() - cy, start.x() - cx))
+            a = (a0 + d + 180) % 360 - 180
+            if snap:
+                a = round(a / 15) * 15
+            s.width = 0.0 if abs(a) < 0.05 else round(a, 2)
+            return
+        # масштаб за угол k: противоположный угол стоит на месте, пропорции сохраняются (и у повёрнутой)
         w0, h0 = abs(x1 - x0) * t.width(), abs(y1 - y0) * t.height()
-        sx, sy = (1 if xs[k] > ax else -1), (1 if ys[k] > ay else -1)
-        f = max((pos.x() - ap.x()) * sx / w0, (pos.y() - ap.y()) * sy / h0, 12 / min(w0, h0))
-        bx = ax + sx * w0 * f / t.width()
-        by = ay + sy * h0 * f / t.height()
-        s.pts = [[min(ax, bx), min(ay, by)], [max(ax, bx), max(ay, by)]]
+        sgn = ((-1, -1), (1, -1), (1, 1), (-1, 1))
+        ux, uy = math.cos(math.radians(a0)), math.sin(math.radians(a0))  # оси картинки на экране
+        loc = lambda px, py: (px * ux - py * uy, px * uy + py * ux)  # из осей картинки в экран
+        sx, sy = sgn[k]
+        ox, oy = loc(-sx * w0 / 2, -sy * h0 / 2)
+        ax, ay = cx + ox, cy + oy  # неподвижный угол
+        vx, vy = pos.x() - ax, pos.y() - ay
+        lx, ly = vx * ux + vy * uy, -vx * uy + vy * ux  # мышь в осях картинки
+        f = max(lx * sx / w0, ly * sy / h0, 12 / min(w0, h0))
+        w, h = w0 * f, h0 * f
+        ox, oy = loc(sx * w / 2, sy * h / 2)
+        ncx, ncy = (ax + ox - t.x()) / t.width(), (ay + oy - t.y()) / t.height()
+        hw, hh = w / 2 / t.width(), h / 2 / t.height()
+        s.pts = [[ncx - hw, ncy - hh], [ncx + hw, ncy + hh]]
 
     def _paint_selection(self, p, t):
         if self.tool not in ("image", "sticker") or self.sel_img is None:
             return
         if not any(s is self.sel_img for _, s in self.images_here()):
             return
-        r = ann.image_rect(self.sel_img, t)
+        s = self.sel_img
         acc = QtGui.QColor(ui.ACCENT)
         p.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        # тонкая рамка точно по пикселям экрана (полпикселя — линия не размывается на два)
         dpr = self.devicePixelRatioF()
-        snap = lambda v: (round(v * dpr) + 0.5) / dpr
-        rr = QtCore.QRectF(QtCore.QPointF(snap(r.left()), snap(r.top())), QtCore.QPointF(snap(r.right()), snap(r.bottom())))
+        if ann.image_angle(s):
+            cs = ann.image_corners(s, t)
+        else:  # ровная — тонкая рамка точно по пикселям экрана (полпикселя — линия не размывается на два)
+            r = ann.image_rect(s, t)
+            snap = lambda v: (round(v * dpr) + 0.5) / dpr
+            cs = self._corners(QtCore.QRectF(QtCore.QPointF(snap(r.left()), snap(r.top())),
+                                             QtCore.QPointF(snap(r.right()), snap(r.bottom()))))
         p.setPen(QtGui.QPen(acc, 1.0 / dpr * max(1, round(dpr))))
         p.setBrush(QtCore.Qt.NoBrush)
-        p.drawRect(rr)
+        p.drawPolygon(QtGui.QPolygonF(cs))
         # ручки — небольшие кружки: тёмная обводка, жёлтая заливка (хватать можно с запасом — HANDLE)
         p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0, 150), 1.0))
         p.setBrush(acc)
-        for c in self._corners(rr):
+        for c in cs:
             p.drawEllipse(c, self.HANDLE_DRAW, self.HANDLE_DRAW)
 
     def _norm(self, pos):
@@ -1974,6 +2057,7 @@ class Viewer(QOpenGLWidget):
                 mode, n, s, k = hit
                 self.sel_img = s
                 self._img_drag = (mode, n, s, k, e.position(), [list(q) for q in s.pts])
+                self._img_angle0 = ann.image_angle(s)
             else:
                 self.sel_img = None
                 self.image_requested.emit(self._norm(e.position()))
@@ -2024,7 +2108,7 @@ class Viewer(QOpenGLWidget):
             if self._erasing or self._badge_at(e.position()) is None:
                 return
         if self._img_drag is not None:
-            self._drag_image(e.position())
+            self._drag_image(e.position(), bool(e.modifiers() & QtCore.Qt.ShiftModifier))
             self.update()
             return
         if self.tool in ("image", "sticker") and self._drag is None and self.img is not None:
@@ -2043,6 +2127,9 @@ class Viewer(QOpenGLWidget):
             elif hit[0] == "move":
                 self.setCursor(QtCore.Qt.SizeAllCursor)
                 self.setToolTip("")
+            elif hit[0] == "rotate":
+                self.setCursor(rotate_cursor())
+                self.setToolTip("Drag to rotate, Shift for 15-degree steps")
             else:
                 self.setCursor(QtCore.Qt.SizeFDiagCursor if hit[3] in (0, 2) else QtCore.Qt.SizeBDiagCursor)
                 self.setToolTip("")
@@ -3221,6 +3308,7 @@ class NoteCard(QtWidgets.QFrame):
     clicked = QtCore.Signal(object)
     edited = QtCore.Signal(object)
     entered = QtCore.Signal(object)  # закончили Enter-ом
+    delete_req = QtCore.Signal(object)  # корзина в углу
 
     def __init__(self, note, num, header):
         super().__init__()
@@ -3249,7 +3337,14 @@ class NoteCard(QtWidgets.QFrame):
         self.edit.hide()
         self.edit.installEventFilter(self)
         self.edit.textChanged.connect(self._changed)
-        v.addWidget(self.head)
+        top = QtWidgets.QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(4)
+        top.addWidget(self.head, 1)
+        self.trash = trash_button("Delete this comment")
+        self.trash.clicked.connect(lambda: self.delete_req.emit(self.note))
+        top.addWidget(self.trash, 0, QtCore.Qt.AlignTop)
+        v.addLayout(top)
         v.addWidget(self.body)
         v.addWidget(self.edit)
         self._update_body()
@@ -3586,6 +3681,7 @@ class Player(QtWidgets.QMainWindow):
         self.viewer.stroke_done.connect(self.on_stroke)
         self.viewer.erased.connect(self.erase_stroke)
         self.viewer.erase_done.connect(self.erase_finished)
+        self.viewer.bubble.delete_req.connect(self.delete_note)
         self.edit_log = []  # для отмены: ("draw",) | ("erase", [(нота, место, штрих, нота удалена)])
         self._erase_batch = []
         self.viewer.image_requested.connect(self.add_ref_image)
@@ -4937,6 +5033,18 @@ class Player(QtWidgets.QMainWindow):
             fw = QtWidgets.QApplication.focusWidget()
             typing = isinstance(fw, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)) or (
                 isinstance(fw, QtWidgets.QLineEdit) and not isinstance(fw.parent(), QtWidgets.QAbstractSpinBox))
+            if typing and isinstance(fw, QtWidgets.QTextEdit) and not fw.toPlainText().strip():
+                # пустой комментарий (открылся сам после «+» или клика по номеру) — пробел не печатаем:
+                # закрываем его и играем дальше; рисунок при этом остаётся
+                bub = self.viewer.bubble
+                if fw is bub.edit and bub.note is not None:
+                    bub.close_edit()
+                    typing = False
+                else:
+                    card = next((c for c in self.cards.values() if c.edit is fw), None)
+                    if card is not None:
+                        clear_focus()
+                        typing = False
             if not typing:
                 if t == QtCore.QEvent.KeyPress and not e.isAutoRepeat():
                     self.toggle_play()
@@ -5350,6 +5458,13 @@ class Player(QtWidgets.QMainWindow):
             self._erase_batch = []
 
     def undo_stroke(self):
+        if self.edit_log and self.edit_log[-1][0] == "delnote":  # вернуть удалённый комментарий
+            _, note, i = self.edit_log.pop()
+            if note not in self.store.notes:
+                self.store.notes.insert(min(i, len(self.store.notes)), note)
+            self.active = note
+            self.notes_changed()
+            return
         if self.edit_log and self.edit_log[-1][0] == "erase":  # вернуть стёртое последним движением ластика
             for note, i, s, gone in reversed(self.edit_log.pop()[1]):
                 if gone and note not in self.store.notes:
@@ -5370,11 +5485,25 @@ class Player(QtWidgets.QMainWindow):
                 self.active = None
             self.notes_changed()
 
-    def delete_note(self):
-        if self.active and self.store:
-            self.store.notes.remove(self.active)
+    def delete_note(self, note=None):
+        """Удалить комментарий (корзина или меню); Cmd/Ctrl+Z возвращает."""
+        note = note if isinstance(note, ann.Note) else self.active
+        if not note or not self.store or note not in self.store.notes:
+            return
+        if self.viewer.bubble.note is note:
+            self.viewer.bubble.note = None
+            self.viewer.bubble.hide()
+        i = self.store.notes.index(note)
+        self.store.notes.remove(note)
+        self.edit_log.append(("delnote", note, i))
+        if self.active is note:
             self.active = None
-            self.notes_changed()
+        if self.draw_note is note:
+            self.draw_note = None
+        if any(x is self.viewer.sel_img for x in note.strokes):
+            self.viewer.sel_img = None
+        QtCore.QTimer.singleShot(0, self.notes_changed)  # карточка с нажатой корзиной удаляется уже после клика
+        self.statusBar().showMessage(f"Comment deleted. {MOD}Z brings it back", 3000)
 
     def badge_clicked(self, note):
         """Клик по номеру на кадре: писать/править комментарий прямо на кадре."""
@@ -5437,6 +5566,7 @@ class Player(QtWidgets.QMainWindow):
                 c.clicked.connect(self.note_clicked)
                 c.edited.connect(self.note_edited)
                 c.entered.connect(self.note_committed)
+                c.delete_req.connect(self.delete_note)
                 self.cards_lay.insertWidget(self.cards_lay.count() - 1, c)
                 self.cards[n.id] = c
             marks = {}

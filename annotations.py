@@ -22,6 +22,7 @@ class Stroke:
     width: float  # доля высоты кадра
     pts: list  # [[x, y], ...] в долях ширины/высоты кадра; у image — два угла [лево-верх, право-низ]
     #            у pen с пером (Wacom) — [x, y, нажим 0…1]: старые версии берут только x, y
+    #            у image width — угол поворота в градусах (старые версии его не читают — картинка ровная)
     data: str = ""  # image: сама картинка (PNG/JPG в base64), хранится прямо в .mooov.json
     alpha: float = 1.0  # непрозрачность штриха / картинки (0.25 … 1)
 
@@ -62,8 +63,32 @@ def stroke_image(s):
 
 
 def image_rect(s, rect):
+    """Рамка картинки без поворота (на экране / странице)."""
     a, b = _map(rect, s.pts[0]), _map(rect, s.pts[-1])
     return QtCore.QRectF(a, b).normalized()
+
+
+def image_angle(s):
+    return float(s.width or 0.0) if s.tool == "image" else 0.0
+
+
+def image_corners(s, rect):
+    """Углы картинки с учётом поворота: лево-верх, право-верх, право-низ, лево-низ."""
+    r = image_rect(s, rect)
+    tr = QtGui.QTransform().translate(r.center().x(), r.center().y()).rotate(image_angle(s))
+    hw, hh = r.width() / 2, r.height() / 2
+    return [tr.map(QtCore.QPointF(x, y)) for x, y in ((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))]
+
+
+def image_contains(s, rect, pos, pad=0.0):
+    """Попадает ли точка в картинку (повёрнутую), с запасом pad пикселей."""
+    r = image_rect(s, rect)
+    tr = QtGui.QTransform().translate(r.center().x(), r.center().y()).rotate(image_angle(s))
+    q = tr.inverted()[0].map(QtCore.QPointF(pos))
+    return abs(q.x()) <= r.width() / 2 + pad and abs(q.y()) <= r.height() / 2 + pad
+
+
+_STROKE_KEYS = set(Stroke.__dataclass_fields__)
 
 
 @dataclass
@@ -89,7 +114,7 @@ class NoteStore:
                 with open(path, encoding="utf-8") as f:
                     data = json.load(f)
                 for d in data.get("notes", []):
-                    d["strokes"] = [Stroke(**s) for s in d.get("strokes", [])]
+                    d["strokes"] = [Stroke(**{k: v for k, v in s.items() if k in _STROKE_KEYS}) for s in d.get("strokes", [])]
                     t = d.get("text", "")
                     if t.startswith(SKETCH_TEXT):  # раньше подпись эскиза писалась в сам текст
                         d["text"] = t[len(SKETCH_TEXT):].lstrip()
@@ -243,6 +268,11 @@ def paint_stroke(p, s, rect, opacity=1.0):
         p.setOpacity(p.opacity() * max(0.0, min(1.0, opacity * s.alpha)))
         p.setRenderHint(QtGui.QPainter.SmoothPixmapTransform, True)
         img = stroke_image(s)
+        ang = image_angle(s)
+        if ang:  # повёрнута вокруг своего центра
+            p.translate(r.center())
+            p.rotate(ang)
+            r = QtCore.QRectF(-r.width() / 2, -r.height() / 2, r.width(), r.height())
         if not img.isNull():
             p.drawImage(r, img)
         if s.color != STICKER:  # тонкая рамка — картинка не сливается с кадром; у стикера своя белая обводка
