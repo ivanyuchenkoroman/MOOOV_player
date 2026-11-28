@@ -5465,8 +5465,30 @@ class Player(QtWidgets.QMainWindow):
     def set_brush(self, v):
         self.viewer.stroke_w = v / 1080
 
+    FADE_STEP = 0.33  # на кадре несколько комментариев: каждый предыдущий на треть прозрачнее, третий назад не виден
+
     def update_overlay(self):
-        self.viewer.overlay = self.store.near(self.frame, self.ghost.value()) if self.store else []
+        """Рисунки комментариев на кадре. Виден полностью один — выбранный (или самый новый);
+        соседние по времени создания бледнеют на треть с каждым шагом и дальше прячутся.
+        Спрятанный показывается, когда его выбирают в списке справа или по номеру."""
+        if not self.store:
+            self.viewer.overlay = []
+            self.viewer.update()
+            return
+        here = sorted((n for n in self.store.notes if n.frame == self.frame), key=lambda n: n.created)
+        focus = self.active if self.active in here else (here[-1] if here else None)
+        rank = {id(n): i for i, n in enumerate(here)}
+        f = rank.get(id(focus), 0)
+        out = []
+        for n, op, num in self.store.near(self.frame, self.ghost.value()):
+            if n.frame == self.frame:
+                op = 1.0 - self.FADE_STEP * abs(rank[id(n)] - f)
+                if op < 0.3:
+                    continue
+                op = 1.0 if n is focus else op
+            out.append((n, op, num))
+        out.sort(key=lambda t: t[1])  # главный — сверху
+        self.viewer.overlay = out
         self.viewer.update()
 
     def make_note(self):
@@ -5600,6 +5622,7 @@ class Player(QtWidgets.QMainWindow):
             c.set_selected(c.note is note)
         if note.frame != self.frame:
             self.goto(note.frame)
+        self.update_overlay()  # выбранный комментарий — в полную силу, остальные на кадре бледнеют
 
     def edit_note(self, note):
         card = self.cards.get(note.id)
