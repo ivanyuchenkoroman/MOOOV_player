@@ -1263,6 +1263,37 @@ def sticker_image(path, px=512):
     return _STICKER_IMG[key]
 
 
+STICKER_MIME = "application/x-mooov-sticker"
+
+
+class StickerButton(QtWidgets.QToolButton):
+    """Клетка сетки стикеров: клик — выбрать, потянуть — перенести прямо на кадр."""
+    dragged = QtCore.Signal(str)
+
+    def __init__(self, path):
+        super().__init__()
+        self.path = path
+        self._press = None
+
+    def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.LeftButton:
+            self._press = e.position()
+        super().mousePressEvent(e)
+
+    def mouseMoveEvent(self, e):
+        if (self._press is not None and e.buttons() & QtCore.Qt.LeftButton
+                and (e.position() - self._press).manhattanLength() >= QtWidgets.QApplication.startDragDistance()):
+            self._press = None
+            self.setDown(False)
+            self.dragged.emit(self.path)
+            return
+        super().mouseMoveEvent(e)
+
+    def mouseReleaseEvent(self, e):
+        self._press = None
+        super().mouseReleaseEvent(e)
+
+
 class StickerPicker(QtWidgets.QFrame):
     """Всплывающая сетка стикеров под кнопкой-звездой."""
     picked = QtCore.Signal(str)
@@ -1287,13 +1318,14 @@ class StickerPicker(QtWidgets.QFrame):
             img = sticker_image(path, 128)
             if img is None:
                 continue
-            b = QtWidgets.QToolButton()
+            b = StickerButton(path)
+            b.dragged.connect(self._drag)
             b.setCheckable(True)
             b.setChecked(path == current)
             b.setIcon(QtGui.QIcon(QtGui.QPixmap.fromImage(img)))
             b.setIconSize(QtCore.QSize(self.CELL - 12, self.CELL - 12))
             b.setFixedSize(self.CELL, self.CELL)
-            b.setToolTip(name)
+            b.setToolTip(f"{name} — click to pick, or drag onto the frame")
             b.setFocusPolicy(QtCore.Qt.NoFocus)
             b.clicked.connect(lambda _=False, p_=path: (self.picked.emit(p_), self.close()))
             grid.addWidget(b, k // self.COLS, k % self.COLS)
@@ -1305,6 +1337,21 @@ class StickerPicker(QtWidgets.QFrame):
         more.setToolTip("Put SVG or PNG files there — they show up here next time")
         more.clicked.connect(self._open_folder)
         v.addWidget(more)
+
+    def _drag(self, path):
+        """Тянем стикер: сетка прячется, перетаскивание ведёт окно плеера (сетка-попап держит мышь)."""
+        win = self.parentWidget()
+        self.hide()
+        md = QtCore.QMimeData()
+        md.setData(STICKER_MIME, path.encode("utf-8"))
+        d = QtGui.QDrag(win)
+        d.setMimeData(md)
+        img = sticker_image(path, 128)
+        if img is not None:
+            pm = QtGui.QPixmap.fromImage(img).scaled(96, 96, QtCore.Qt.KeepAspectRatio, QtCore.Qt.SmoothTransformation)
+            d.setPixmap(pm)
+            d.setHotSpot(QtCore.QPoint(pm.width() // 2, pm.height() // 2))
+        QtCore.QTimer.singleShot(0, lambda: (d.exec(QtCore.Qt.CopyAction), self.close()))
 
     def _open_folder(self):
         d = sticker_dirs()[1]
@@ -4188,7 +4235,17 @@ class Player(QtWidgets.QMainWindow):
         pt = self.timeline.mapFrom(self, e.position().toPoint())
         return QtCore.QPointF(pt) if self.timeline.rect().contains(pt) else None
 
+    def _sticker_drop(self, e):
+        """Путь стикера, который тащат из сетки, если его бросают на кадр; иначе None."""
+        if not e.mimeData().hasFormat(STICKER_MIME) or not self.src or self.viewer.img is None:
+            return None
+        return bytes(e.mimeData().data(STICKER_MIME)).decode("utf-8")
+
     def dragEnterEvent(self, e):
+        if self._sticker_drop(e):
+            e.setDropAction(QtCore.Qt.CopyAction)
+            e.accept()
+            return
         paths = self._drop_paths(e)
         if not paths and not self._ref_drop(e):
             return
@@ -4208,6 +4265,12 @@ class Player(QtWidgets.QMainWindow):
         self.drop.raise_()
 
     def dragMoveEvent(self, e):
+        if self._sticker_drop(e):
+            vp = self.viewer.mapFrom(self, e.position().toPoint())
+            ok = self.viewer.rect().contains(vp)
+            e.setDropAction(QtCore.Qt.CopyAction)
+            e.setAccepted(ok)  # стикер — только на кадр
+            return
         self._accept_drop(e)
         if self._ref_drop(e):
             return
@@ -4234,6 +4297,15 @@ class Player(QtWidgets.QMainWindow):
     def dropEvent(self, e):
         self.drop.hide()
         self.timeline.set_drop_hint(None)
+        if path := self._sticker_drop(e):
+            vp = self.viewer.mapFrom(self, e.position().toPoint())
+            if not self.viewer.rect().contains(vp):
+                return
+            e.setDropAction(QtCore.Qt.CopyAction)
+            e.accept()
+            pos = self.viewer._norm(vp.toPointF())
+            QtCore.QTimer.singleShot(0, lambda: self.drop_sticker(path, pos))
+            return
         paths = self._drop_paths(e)
         if not paths and not self._ref_drop(e):
             return
@@ -5313,6 +5385,31 @@ class Player(QtWidgets.QMainWindow):
         scr = (btn.screen() or QtGui.QGuiApplication.primaryScreen()).availableGeometry()
         pop.move(max(scr.left() + 8, min(g.x(), scr.right() - pop.width() - 8)), g.y())
         pop.show()
+
+    def drop_sticker(self, path, pos):
+        """Стикер, перенесённый из сетки на кадр: встаёт в точку броска, инструмент — стикеры (можно ставить ещё).
+        Пока пишется комментарий — в него."""
+        self.use_sticker(path)
+        self.tool_btns["sticker"].setChecked(True)
+        note = self.commenting_note()
+        if note is not None:
+            img = sticker_image(path, 512)
+            fr = self.viewer.img
+            if img is None or fr is None:
+                return
+            s = ann.image_stroke(img, pos, (fr.width(), fr.height()), height=0.2)
+            s.color = ann.STICKER
+            s.alpha = self.viewer.alpha
+            note.strokes.append(s)
+            self.active = note
+            self.edit_log.append(("draw",))
+            self.notes_changed()
+            self.viewer.sel_img = s
+            self.viewer.update()
+            if self.viewer.bubble.note is note:
+                self.viewer.bubble.edit.setFocus()
+            return
+        self.add_ref_image(pos)
 
     def use_sticker(self, path):
         self.sticker = path
