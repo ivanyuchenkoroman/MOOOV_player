@@ -3736,7 +3736,7 @@ class Player(QtWidgets.QMainWindow):
         self.viewer.image_requested.connect(self.add_ref_image)
         self.viewer.image_edited.connect(lambda n: (self.note_edited(n), self.viewer.update()))
         self.viewer.bubble.changed.connect(self.bubble_changed)
-        self.viewer.bubble.done.connect(lambda n: self.notes_changed())
+        self.viewer.bubble.done.connect(lambda n: (self.notes_changed(), QtCore.QTimer.singleShot(0, self.keys_back)))
         self.viewer.bubble.entered.connect(self.note_committed)
         self.draw_note = None  # комментарий, в который идут штрихи («+» или эскиз); Enter его закрывает
         self.viewer.badge_clicked.connect(self.badge_clicked)
@@ -3978,6 +3978,11 @@ class Player(QtWidgets.QMainWindow):
         m.addAction(f"Visit {SITE}", lambda: ui.open_url(QtCore.QUrl(SITE_URL)))
 
         QtWidgets.QApplication.instance().installEventFilter(self)  # пробел = Play/Stop везде
+        if os.environ.get("MOOOV_SPACE_LOG") == "1" or os.path.exists(os.path.join(
+                QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.AppDataLocation), "space_log.on")):
+            d = QtCore.QStandardPaths.writableLocation(QtCore.QStandardPaths.AppDataLocation)
+            os.makedirs(d, exist_ok=True)
+            self._space_log = os.path.join(d, "space_log.txt")
 
         self.save_timer = QtCore.QTimer(self, singleShot=True, interval=400)
         self.save_timer.timeout.connect(self.save_notes)
@@ -5116,13 +5121,19 @@ class Player(QtWidgets.QMainWindow):
             if img is not None:
                 self.add_image_to_note(note, img)
                 return True
+        if t in (QtCore.QEvent.KeyPress, QtCore.QEvent.InputMethod) and self._space_log is not None:
+            self._log_space(obj, e)
+        if (t == QtCore.QEvent.InputMethod and e.commitString() == " " and not e.preeditString()
+                and self._ours(obj) and not self._typing(QtWidgets.QApplication.focusWidget())):
+            # пробел пришёл через систему ввода (рукописный ввод пером / IME), а текст никто не набирает — это Play
+            self.toggle_play()
+            return True
         if (t in (QtCore.QEvent.KeyPress, QtCore.QEvent.ShortcutOverride) and e.key() == QtCore.Qt.Key_Space
                 and not e.modifiers() & ~QtCore.Qt.KeypadModifier
-                and QtWidgets.QApplication.activeWindow() is self
+                and self._ours(obj)
                 and QtWidgets.QApplication.activePopupWidget() is None):
             fw = QtWidgets.QApplication.focusWidget()
-            typing = isinstance(fw, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)) or (
-                isinstance(fw, QtWidgets.QLineEdit) and not isinstance(fw.parent(), QtWidgets.QAbstractSpinBox))
+            typing = self._typing(fw)
             if typing and isinstance(fw, QtWidgets.QTextEdit) and not fw.toPlainText().strip():
                 # пустой комментарий (открылся сам после «+» или клика по номеру) — пробел не печатаем:
                 # закрываем его и играем дальше; рисунок при этом остаётся
@@ -5140,6 +5151,46 @@ class Player(QtWidgets.QMainWindow):
                     self.toggle_play()
                 return True  # кнопки/списки/поля чисел не перехватывают пробел
         return super().eventFilter(obj, e)
+
+    def _ours(self, obj):
+        """Событие идёт в главное окно плеера (в него или в его виджет), а не в диалог.
+        Не через QApplication.activeWindow(): после ввода текста пером/IME Windows она бывает пустой,
+        пока не переключишься на другое окно и обратно."""
+        if obj is self or obj is self.windowHandle():
+            return True
+        return isinstance(obj, QtWidgets.QWidget) and obj.window() is self
+
+    @staticmethod
+    def _typing(fw):
+        return isinstance(fw, (QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)) or (
+            isinstance(fw, QtWidgets.QLineEdit) and not isinstance(fw.parent(), QtWidgets.QAbstractSpinBox))
+
+    def keys_back(self):
+        """Текст закончен (Enter / Esc / инструмент): система ввода отпускает поле, клавиши снова окну плеера."""
+        im = QtGui.QGuiApplication.inputMethod()
+        im.reset()
+        im.hide()
+        clear_focus()
+        if self.isActiveWindow() is False or QtWidgets.QApplication.activeWindow() is None:
+            self.activateWindow()
+        self.setFocus(QtCore.Qt.OtherFocusReason)
+
+    _space_log = None  # путь к журналу пробела (MOOOV_SPACE_LOG=1) — найти, куда уходит пробел
+
+    def _log_space(self, obj, e):
+        try:
+            if e.type() == QtCore.QEvent.KeyPress and e.key() != QtCore.Qt.Key_Space:
+                return
+            fw = QtWidgets.QApplication.focusWidget()
+            aw = QtWidgets.QApplication.activeWindow()
+            line = (f"{time.strftime('%H:%M:%S')} {'KEY' if e.type() == QtCore.QEvent.KeyPress else 'IME'}"
+                    f" obj={type(obj).__name__} ours={self._ours(obj)} focus={type(fw).__name__ if fw else None}"
+                    f" active={type(aw).__name__ if aw else None} popup={QtWidgets.QApplication.activePopupWidget() is not None}"
+                    + (f" commit={e.commitString()!r}" if e.type() == QtCore.QEvent.InputMethod else "") + "\n")
+            with open(self._space_log, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
 
     def toggle_play(self):
         if self.playing:
@@ -5361,7 +5412,7 @@ class Player(QtWidgets.QMainWindow):
             if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
                 if fw is self.viewer.bubble.edit:
                     self.viewer.bubble.close_edit()
-                clear_focus()
+                self.keys_back()
         self.viewer.set_tool(tool)
         for k, b in self.tool_btns.items():
             b.setChecked(k == tool)
@@ -5736,6 +5787,7 @@ class Player(QtWidgets.QMainWindow):
 
     def note_committed(self, note):
         """Enter в комментарии: он готов, следующий рисунок на кадре — уже новый комментарий."""
+        QtCore.QTimer.singleShot(0, self.keys_back)
         if self.draw_note is note:
             self.draw_note = None
 
