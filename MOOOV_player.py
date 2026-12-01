@@ -5355,6 +5355,13 @@ class Player(QtWidgets.QMainWindow):
                 self.last_tool = tool
             self.stop()
             self.draw_fold.set_open(True)
+            # взяли инструмент — набор текста закончен (имя, карточка, пузырь): пробел снова Play,
+            # клавиши снова плееру. Кнопки инструментов фокус не берут, поэтому снимаем его сами
+            fw = QtWidgets.QApplication.focusWidget()
+            if isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit)):
+                if fw is self.viewer.bubble.edit:
+                    self.viewer.bubble.close_edit()
+                clear_focus()
         self.viewer.set_tool(tool)
         for k, b in self.tool_btns.items():
             b.setChecked(k == tool)
