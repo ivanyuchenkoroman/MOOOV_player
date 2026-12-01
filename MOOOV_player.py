@@ -5912,10 +5912,11 @@ class Player(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(self, "MOOOV_player", "No comments to export")
             return
         self.stop()
+        day = time.strftime("%Y-%m-%d")  # дата в имени: PDF за разные дни не перезаписывают друг друга
         if isinstance(self.src, CompositeSource):
-            default = os.path.join(os.path.dirname(self.src.clips[0].sidecar), "edit.comments.pdf")
+            default = os.path.join(os.path.dirname(self.src.clips[0].sidecar), f"edit.comments_{day}.pdf")
         else:
-            default = os.path.splitext(self.src.sidecar)[0].replace(".mooov", "") + ".comments.pdf"
+            default = os.path.splitext(self.src.sidecar)[0].replace(".mooov", "") + f".comments_{day}.pdf"
         path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Export PDF", default, "PDF (*.pdf)")
         if not path:
             return
