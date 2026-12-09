@@ -3676,8 +3676,10 @@ def hgroup(*widgets, spacing=6, h=None):
 
 class NoteCard(QtWidgets.QFrame):
     """Карточка комментария в правой панели. Клик — выбрать и перейти на кадр,
-    двойной клик — редактировать текст прямо в карточке (обводится рамкой)."""
+    двойной клик — редактировать текст прямо в карточке (обводится рамкой),
+    нажать и провести влево-вправо — важность 0…5 (подсветка от серого к красному)."""
     clicked = QtCore.Signal(object)
+    priority_set = QtCore.Signal(object, int)  # (заметка, важность до протяжки) — протяжку закончили
     edited = QtCore.Signal(object)
     entered = QtCore.Signal(object)  # закончили Enter-ом
     delete_req = QtCore.Signal(object)  # корзина в углу
@@ -3687,6 +3689,10 @@ class NoteCard(QtWidgets.QFrame):
         self.note = note
         self.editing = False
         self.selected = False
+        self._press = None  # (x нажатия, важность до) — может стать протяжкой важности
+        self._dragging = False
+        self.setToolTip("Click — go to the frame · double-click — edit\n"
+                        "Press and drag left ↔ right — importance (grey → red)")
         v = QtWidgets.QVBoxLayout(self)
         v.setContentsMargins(10, 8, 10, 8)
         v.setSpacing(4)
@@ -3789,12 +3795,77 @@ class NoteCard(QtWidgets.QFrame):
                 self.finish_edit()
         return False
 
+    DRAG_START = 8  # px вбок — это уже протяжка важности, а не клик
+
     def mousePressEvent(self, e):
         if not self.editing:
             clear_focus()  # закончить редактирование другой карточки
+        if e.button() == QtCore.Qt.LeftButton and not self.editing:
+            self._press = (e.position().x(), self.note.priority)
         self.clicked.emit(self.note)
 
+    def _level_at(self, x):
+        """Важность по x: левый край — 0, правый — 5, ровными ступенями."""
+        w = max(1.0, self.width() - 16.0)
+        return max(0, min(ann.PRIORITY_MAX, int(round((x - 8.0) / w * ann.PRIORITY_MAX))))
+
+    def mouseMoveEvent(self, e):
+        if self._press is None:
+            return
+        x = e.position().x()
+        if not self._dragging and abs(x - self._press[0]) >= self.DRAG_START:
+            self._dragging = True
+            self.setCursor(QtCore.Qt.SizeHorCursor)
+        if self._dragging:
+            lv = self._level_at(x)
+            if lv != self.note.priority:
+                self.note.priority = lv
+                self.update()
+
+    def mouseReleaseEvent(self, e):
+        press, dragging = self._press, self._dragging
+        self._press, self._dragging = None, False
+        self.unsetCursor()
+        if dragging and press and self.note.priority != press[1]:
+            self.priority_set.emit(self.note, press[1])
+
+    def paintEvent(self, e):
+        super().paintEvent(e)  # фон и рамка из стиля
+        lv = self.note.priority
+        if lv <= 0 and not self._dragging:
+            return
+        p = QtGui.QPainter(self)
+        p.setRenderHint(QtGui.QPainter.Antialiasing)
+        r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
+        path = QtGui.QPainterPath()
+        path.addRoundedRect(r, ui.RADIUS_CARD - 1, ui.RADIUS_CARD - 1)
+        p.setClipPath(path)
+        if lv > 0:
+            c = ann.priority_color(lv)
+            g = QtGui.QLinearGradient(r.topLeft(), r.topRight())
+            strong = 70 + 22 * lv  # чем важнее, тем гуще и дальше вправо
+            c0, c1, c2 = QtGui.QColor(c), QtGui.QColor(c), QtGui.QColor(c)
+            c0.setAlpha(min(255, strong))
+            c1.setAlpha(min(255, strong // 3))
+            c2.setAlpha(0)
+            g.setColorAt(0.0, c0)
+            g.setColorAt(0.12 + 0.12 * lv, c1)
+            g.setColorAt(0.35 + 0.13 * lv, c2)
+            p.fillRect(r, g)
+            p.fillRect(QtCore.QRectF(r.left(), r.top(), 3, r.height()), c)  # полоска слева — цвет важности
+        # шкала из 5 рисок внизу справа: сколько горит — такая важность
+        seg, gap = 9.0, 3.0
+        x0 = r.right() - 10 - ann.PRIORITY_MAX * (seg + gap) + gap
+        y = r.bottom() - 7
+        p.setPen(QtCore.Qt.NoPen)
+        for k in range(1, ann.PRIORITY_MAX + 1):
+            col = ann.priority_color(k) if k <= lv else QtGui.QColor(255, 255, 255, 40)
+            p.setBrush(col)
+            p.drawRoundedRect(QtCore.QRectF(x0 + (k - 1) * (seg + gap), y, seg, 3), 1.5, 1.5)
+        p.end()
+
     def mouseDoubleClickEvent(self, e):
+        self._press, self._dragging = None, False
         self.clicked.emit(self.note)
         self.start_edit()
 
@@ -5772,7 +5843,19 @@ class Player(QtWidgets.QMainWindow):
         self.author.textChanged.connect(lambda t: self.settings.setValue("author", t))
         v.addWidget(self.author)
 
-        v.addWidget(title("COMMENTS"))
+        head = QtWidgets.QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.setSpacing(4)
+        head.addWidget(title("COMMENTS"), 1)
+        self.btn_sort = ui.icon_button("sort", "Sort by importance — most important first\n"
+                                       "(off — by frame). Drag across a comment to set its importance", checkable=True)
+        self.btn_sort.setChecked(str(self.settings.value("notes_by_priority", "false")).lower() == "true")
+        self.btn_sort.toggled.connect(self._sort_toggled)
+        self.btn_clear = ui.icon_button("trash", "Delete all comments of this clip…")
+        self.btn_clear.clicked.connect(self.clear_notes)
+        head.addWidget(self.btn_sort)
+        head.addWidget(self.btn_clear)
+        v.addLayout(head)
         self.cards = {}
         self.cards_box = QtWidgets.QWidget()
         self.cards_lay = QtWidgets.QVBoxLayout(self.cards_box)
@@ -6107,6 +6190,17 @@ class Player(QtWidgets.QMainWindow):
             self._erase_batch = []
 
     def undo_stroke(self):
+        if self.edit_log and self.edit_log[-1][0] == "prio":  # вернуть прежнюю важность
+            _, note, old = self.edit_log.pop()
+            note.priority = old
+            self.notes_changed()
+            return
+        if self.edit_log and self.edit_log[-1][0] == "clearnotes":  # вернуть все удалённые разом
+            _, notes = self.edit_log.pop()
+            have = set(map(id, self.store.notes))
+            self.store.notes = [n for n in notes if id(n) not in have] + self.store.notes
+            self.notes_changed()
+            return
         if self.edit_log and self.edit_log[-1][0] == "delnote":  # вернуть удалённый комментарий
             _, note, i = self.edit_log.pop()
             if note not in self.store.notes:
@@ -6200,6 +6294,43 @@ class Player(QtWidgets.QMainWindow):
         a = f"<br><span style='color:#888'>{who}</span>"
         return f"frame {n.number}  ·  {self.timecode(n.frame)}{a}"
 
+    def _sort_toggled(self, on):
+        self.settings.setValue("notes_by_priority", "true" if on else "false")
+        self.refresh_notes()
+
+    def note_priority(self, note, old):
+        """Протянули по карточке — важность задана; Cmd/Ctrl+Z возвращает прежнюю."""
+        self.edit_log.append(("prio", note, old))
+        self.statusBar().showMessage(
+            f"Importance {note.priority}/{ann.PRIORITY_MAX}" if note.priority else "Importance cleared", 2000)
+        self.save_timer.start()
+        if self.btn_sort.isChecked():
+            QtCore.QTimer.singleShot(0, self.refresh_notes)  # пересортировать уже после отпускания
+
+    def clear_notes(self):
+        """Удалить все комментарии клипа (монтажа) — после вопроса; Cmd/Ctrl+Z возвращает все."""
+        if not self.store:
+            return
+        notes = [n for n in self.store.notes if not n.is_empty()]
+        if not notes:
+            self.statusBar().showMessage("No comments to delete", 2000)
+            return
+        r = QtWidgets.QMessageBox.question(
+            self, "Delete all comments",
+            f"Delete all {len(notes)} comments of this clip?\n{MOD}Z brings them back.",
+            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Cancel)
+        if r != QtWidgets.QMessageBox.Yes:
+            return
+        self.viewer.bubble.close_edit()
+        self.viewer.bubble.note = None
+        self.viewer.bubble.hide()
+        self.edit_log.append(("clearnotes", list(self.store.notes)))
+        self.store.notes = []
+        self.active = self.draw_note = None
+        self.viewer.sel_img = None
+        QtCore.QTimer.singleShot(0, self.notes_changed)
+        self.statusBar().showMessage(f"All comments deleted. {MOD}Z brings them back", 4000)
+
     def notes_changed(self):
         self.refresh_notes()
         self.update_overlay()
@@ -6208,16 +6339,22 @@ class Player(QtWidgets.QMainWindow):
     def refresh_notes(self):
         for c in self.cards.values():
             c.edit.removeEventFilter(c)
+            self.cards_lay.removeWidget(c)  # сразу из списка — не мелькает рядом с новыми
+            c.hide()
             c.deleteLater()
         self.cards = {}
         if self.store:
-            for num, n in self.store.numbered():
+            rows = self.store.numbered()
+            if self.btn_sort.isChecked():  # важные сверху; номера остаются по кадрам
+                rows = sorted(rows, key=lambda t: (-t[1].priority, t[0]))
+            for num, n in rows:
                 c = NoteCard(n, num, self.note_header(n))
                 c.set_selected(n is self.active)
                 c.clicked.connect(self.note_clicked)
                 c.edited.connect(self.note_edited)
                 c.entered.connect(self.note_committed)
                 c.delete_req.connect(self.delete_note)
+                c.priority_set.connect(self.note_priority)
                 self.cards_lay.insertWidget(self.cards_lay.count() - 1, c)
                 self.cards[n.id] = c
             marks = {}

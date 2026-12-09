@@ -556,6 +556,12 @@ def _draw(p, name):
             for a in range(8):
                 r = math.radians(a * 45)
                 p.drawLine(P(9 + 5.4 * math.cos(r), 9 + 5.4 * math.sin(r)), P(9 + 7 * math.cos(r), 9 + 7 * math.sin(r)))
+        elif name == "sort":  # сортировка: полоски от длинной к короткой + стрелка вниз
+            for y, x1 in ((5, 11), (9, 9), (13, 7)):
+                p.drawLine(P(3, y), P(x1, y))
+            p.drawLine(P(14, 4), P(14, 14))
+            p.drawLine(P(11.5, 11.5), P(14, 14))
+            p.drawLine(P(16.5, 11.5), P(14, 14))
         elif name in ("volume", "volume_low", "mute"):  # динамик; волны — громкость, крестик — без звука
             path = QtGui.QPainterPath(P(3, 7))
             for q in ((5.8, 7), (9.5, 4), (9.5, 14), (5.8, 11), (3, 11)):

@@ -100,9 +100,23 @@ class Note:
     strokes: list = field(default_factory=list)
     created: float = field(default_factory=time.time)
     id: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
+    priority: int = 0  # важность 0 (не задана) … 5; в файле — отдельным словарём, старые версии его не видят
 
     def is_empty(self):
         return not self.strokes and not self.text.strip()
+
+
+PRIORITY_MAX = 5
+_NOTE_KEYS = {"frame", "number", "text", "author", "strokes", "created", "id"}  # что пишем в notes[] (как раньше)
+
+
+def priority_color(level):
+    """Цвет важности: 1 — серый … 5 — красный; 0 — None (не задана)."""
+    if level <= 0:
+        return None
+    t = (min(level, PRIORITY_MAX) - 1) / (PRIORITY_MAX - 1)
+    g, r = (0x8a, 0x8a, 0x8a), (0xf0, 0x3e, 0x3e)
+    return QtGui.QColor(*[round(g[i] + (r[i] - g[i]) * t) for i in range(3)])
 
 
 class NoteStore:
@@ -113,7 +127,10 @@ class NoteStore:
             try:
                 with open(path, encoding="utf-8") as f:
                     data = json.load(f)
+                prio = data.get("priority", {}) or {}
                 for d in data.get("notes", []):
+                    d = {k: v for k, v in d.items() if k in _NOTE_KEYS}  # чужие / будущие поля не роняют чтение
+                    d["priority"] = int(prio.get(d.get("id", ""), 0) or 0)
                     d["strokes"] = [Stroke(**{k: v for k, v in s.items() if k in _STROKE_KEYS}) for s in d.get("strokes", [])]
                     t = d.get("text", "")
                     if t.startswith(SKETCH_TEXT):  # раньше подпись эскиза писалась в сам текст
@@ -147,7 +164,10 @@ class NoteStore:
         notes = [n for n in self.notes if not n.is_empty()]
         if not notes and not os.path.exists(self.path):
             return  # не плодим пустые .mooov.json рядом с каждым открытым файлом
-        data = {"version": 1, "notes": [asdict(n) for n in notes]}
+        data = {"version": 1, "notes": [{k: v for k, v in asdict(n).items() if k in _NOTE_KEYS} for n in notes]}
+        prio = {n.id: n.priority for n in notes if n.priority}
+        if prio:
+            data["priority"] = prio
         tmp = self.path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
@@ -465,6 +485,8 @@ def export_pdf(path, items, get_image, file_label, timecode, progress=None, matt
         fml, fmk = QtGui.QFontMetricsF(fmeta), QtGui.QFontMetricsF(fkey)
         sep = "   ·   "
         parts = [(by, fmeta, fml, dim)] + [(t, fkey, fmk, fg) for t in (created_str(note), fname) if t]
+        if note.priority:  # важность — её цветом
+            parts.append((f"Importance {note.priority}/{PRIORITY_MAX}", fkey, fmk, priority_color(note.priority)))
         # не влезает — сначала ужимаем имя файла (середину), потом подпись
         for k in (len(parts) - 1, 0):
             total = sum(mt.horizontalAdvance(t) for t, _, mt, _ in parts) + fml.horizontalAdvance(sep) * (len(parts) - 1)
