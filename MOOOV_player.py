@@ -430,6 +430,108 @@ class VideoSource:
             return cv2.cvtColor(a, cv2.COLOR_BGR2RGB)
 
 
+try:
+    from PySide6 import QtMultimedia  # звук клипа
+except Exception:  # без модуля — плеер просто без звука
+    QtMultimedia = None
+
+
+class Audio:
+    """Звуковая дорожка видео: QMediaPlayer играет её, плеер подтягивает её к кадру на экране."""
+    DRIFT = 0.2  # разошлись больше чем на столько секунд — перескочить звуком на место
+
+    def __init__(self, parent):
+        self.ok = QtMultimedia is not None
+        self.path = None
+        self.want = None  # (секунда, играть ли) — исполнить, когда файл загрузится
+        self.last_fix = 0.0
+        if not self.ok:
+            return
+        self.out = QtMultimedia.QAudioOutput(parent)
+        self.mp = QtMultimedia.QMediaPlayer(parent)
+        self.mp.setAudioOutput(self.out)
+        self.mp.mediaStatusChanged.connect(self._status)
+        self.mp.errorOccurred.connect(lambda *_: None)  # нет звука в файле / кодек — молча
+
+    def _loaded(self):
+        S = QtMultimedia.QMediaPlayer.MediaStatus
+        return self.mp.mediaStatus() in (S.LoadedMedia, S.BufferedMedia, S.BufferingMedia, S.EndOfMedia)
+
+    def _status(self, st):
+        if self._loaded():
+            try:
+                self.mp.setActiveVideoTrack(-1)  # картинку показывает плеер сам — видео тут не декодировать
+            except Exception:
+                pass
+        if self.want and self._loaded():
+            sec, play = self.want
+            self.want = None
+            self.mp.setPosition(int(sec * 1000))
+            if play:
+                self.mp.play()
+
+    def set_volume(self, v, muted):
+        if self.ok:
+            self.out.setVolume(max(0.0, min(1.0, v)))
+            self.out.setMuted(muted)
+
+    def play_at(self, path, sec, rate):
+        """Играть файл path с секунды sec со скоростью rate (1 — как записано)."""
+        if not self.ok:
+            return
+        if path is None:
+            self.pause()
+            return
+        self.mp.setPlaybackRate(max(0.1, min(4.0, rate)))
+        if path != self.path:
+            self.path = path
+            self.want = (sec, True)
+            self.mp.setSource(QtCore.QUrl.fromLocalFile(path))
+            return
+        if not self._loaded():
+            self.want = (sec, True)
+            return
+        if not self.mp.hasAudio():
+            return
+        self.mp.setPosition(int(sec * 1000))
+        self.mp.play()
+        self.last_fix = time.perf_counter()
+
+    def follow(self, path, sec, rate, jumped):
+        """Идёт воспроизведение: звук должен быть на секунде sec. Сменился файл, скачок (петля) или ушёл — поправить."""
+        if not self.ok:
+            return
+        if path == self.path and self._loaded() and not self.mp.hasAudio():
+            return  # в файле нет звука
+        if path != self.path or jumped or not self.playing():
+            if path != self.path or jumped or self.want is None:
+                self.play_at(path, sec, rate)
+            return
+        now = time.perf_counter()
+        if now - self.last_fix > 0.6 and abs(self.mp.position() / 1000.0 - sec) > self.DRIFT * max(1.0, rate):
+            self.mp.setPosition(int(sec * 1000))
+            self.last_fix = now
+
+    def playing(self):
+        return self.ok and self.mp.playbackState() == QtMultimedia.QMediaPlayer.PlaybackState.PlayingState
+
+    def set_rate(self, rate):
+        if self.ok:
+            self.mp.setPlaybackRate(max(0.1, min(4.0, rate)))
+
+    def pause(self):
+        if self.ok:
+            self.want = None
+            self.mp.pause()
+
+    def unload(self):
+        if self.ok:
+            self.want = None
+            self.mp.stop()
+            self.mp.setSource(QtCore.QUrl())
+            self.path = None
+
+
 class CompositeSource:
     """Монтаж: несколько клипов подряд на одном таймлайне. Кадры нумеруются 1..N сквозь все клипы."""
 
@@ -2332,6 +2434,9 @@ class Timeline(QtWidgets.QWidget):
         self._pan = None  # (x нажатия, v0 до) — тянем средней кнопкой
         self._last_frame = 0  # плейхед ушёл за край вида — вид догоняет его страницей
         self.big = False  # режим монтажа (панель Edit): дорожки слоёв выше, текст крупнее
+        self.snap = dict(self.SNAP_DEFAULT)  # к чему липнут края: Edit → Snapping, правый клик по таймлайну
+        self.settings = None  # QSettings плеера — помнить настройки привязки
+        self.hover_row = None  # полоска под мышью — у неё видны ручки краёв
         self.LANE, self.BAR, self.FONT = 20, 16, 10  # шаг дорожек, высота полоски, размер текста на полосках
         self.setFixedHeight(self.BASE)
         self.setMouseTracking(True)
@@ -2484,6 +2589,8 @@ class Timeline(QtWidgets.QWidget):
                 p.drawRoundedRect(r, 8, 8)  # пустое место, откуда тащим
                 continue
             self._layer_bar(p, k, r, fm)
+            if k < len(self.layers):
+                self._paint_edges(p, k, r)
             row = self._row(k)
             if row[7] + row[0] < self.n and not row[11] and r.right() + 8 < self._x(self.n - 1):
                 rest = QtCore.QRectF(r.right() + 3, r.top(), self._x(self.n - 1) + cw / 2 - r.right() - 4.5, r.height())
@@ -2506,6 +2613,35 @@ class Timeline(QtWidgets.QWidget):
             y = self.BASE - 2.0 + self.LANE * (t if t <= k else t + 1) - 2.5
             p.fillRect(QtCore.QRectF(self._layer_rect(k).left(), y, self._layer_rect(k).width(), 2),
                        QtGui.QColor(ui.ACCENT))
+
+    def _edge_w(self):
+        return 7 if self.big else 5  # за сколько px от края полоски ловится обрезка
+
+    def _paint_edges(self, p, k, r):
+        """Ручки обрезки на краях слоя: тонкие у полоски под мышью, жёлтые со стрелкой — у края под мышью или который тянем."""
+        live = self.drag_trim[1] if self.drag_trim is not None and self.drag_trim[0] == k else None
+        hot = self.hover_layer[1] if self.hover_layer and self.hover_layer[0] == k else None
+        if live is None and self.hover_row != k:
+            return
+        C = QtGui.QColor
+        p.save()
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        for side, x, d in (("trim_l", r.left(), 1), ("trim_r", r.right(), -1)):
+            on = side in (live, hot)
+            if not on and live is not None:
+                continue
+            gw = 4.0 if on else 2.0
+            gr = QtCore.QRectF(x - gw / 2 + d * (gw / 2 + 0.5), r.top() + (1 if on else 4), gw, r.height() - (2 if on else 8))
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(C(ui.ACCENT) if on else C(ui.BORDER_HI))
+            p.drawRoundedRect(gr, gw / 2, gw / 2)
+            if on:  # стрелка ◂▸ снаружи края: сюда тянуть
+                cy = r.center().y()
+                ox = x - d * 7
+                p.setBrush(C(ui.ACCENT))
+                p.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(ox - d * 3.5, cy), QtCore.QPointF(ox + d * 1.5, cy - 4),
+                                               QtCore.QPointF(ox + d * 1.5, cy + 4)]))
+        p.restore()
 
     def _grip_rect(self, r):
         """≡ — по центру полоски: клик — меню слоя."""
@@ -2632,12 +2768,13 @@ class Timeline(QtWidgets.QWidget):
         if k is None:
             return None
         r = self._layer_rect(k)
-        if not (r.left() - 3 <= pos.x() <= r.right() + 3):
+        if not (r.left() - self._edge_w() <= pos.x() <= r.right() + self._edge_w()):
             return None
+        ew = self._edge_w()
         if k < len(self.layers) and r.width() > 30:  # за край полоски — обрезать слой с начала / с конца
-            if abs(pos.x() - r.left()) <= 4:
+            if abs(pos.x() - r.left()) <= ew:
                 return k, "trim_l"
-            if abs(pos.x() - r.right()) <= 4:
+            if abs(pos.x() - r.right()) <= ew:
                 return k, "trim_r"
         if not (r.left() <= pos.x() <= r.right()):
             return None
@@ -2657,21 +2794,69 @@ class Timeline(QtWidgets.QWidget):
         """x границы перед кадром f (между f-1 и f)."""
         return self.PAD + self._cw() * (f - self.v0)
 
+    SNAP_DEFAULT = {"on": True, "layers": True, "clips": True, "ends": True, "playhead": True, "io": True}
+    SNAP_LABELS = (("layers", "Edges of other layers"), ("clips", "Clip joins in the edit"),
+                   ("ends", "Start and end of the timeline"), ("playhead", "Playhead"), ("io", "In / Out"))
+
+    def load_snap(self, settings):
+        self.settings = settings
+        for k, v in self.SNAP_DEFAULT.items():
+            self.snap[k] = str(settings.value(f"snap_{k}", "true" if v else "false")).lower() == "true"
+
+    def set_snap(self, key, on):
+        self.snap[key] = on
+        if self.settings is not None:
+            self.settings.setValue(f"snap_{key}", "true" if on else "false")
+        self.update()
+
+    def snap_menu(self, parent_menu):
+        """Подменю «Snapping»: привязка вкл/выкл и к чему липнуть. Alt при перетаскивании — без привязки."""
+        m = parent_menu.addMenu("Snapping")
+        self.fill_snap(m)
+        return m
+
+    def fill_snap(self, m):
+        m.clear()
+        a = m.addAction("Snap edges  (hold Alt while dragging to skip)")
+        a.setCheckable(True)
+        a.setChecked(self.snap["on"])
+        a.toggled.connect(lambda on: self.set_snap("on", on))
+        m.addSeparator()
+        for key, label in self.SNAP_LABELS:
+            a = m.addAction(label)
+            a.setCheckable(True)
+            a.setChecked(self.snap[key])
+            a.setEnabled(self.snap["on"])
+            a.toggled.connect(lambda on, k=key: self.set_snap(k, on))
+
     def _snap_targets(self, skip):
-        """Границы, к которым липнут края полосок: начало и конец A, In / Out, плейхед, стыки клипов, края других слоёв."""
-        t = {0, self.n, self.frame}
-        if self.io:
+        """Границы, к которым липнут края полосок — какие включены: края других слоёв (с учётом обрезки),
+        стыки клипов, начало и конец, плейхед, In / Out."""
+        S = self.snap
+        t = set()
+        if S["ends"]:
+            t |= {0, self.n}
+        if S["playhead"]:
+            t.add(self.frame)
+        if S["io"] and self.io:
             t |= {self.io[0], self.io[1] + 1}
-        for o, n, _ in self.clips or []:
-            t |= {o, o + n}
-        for j in range(len(self.layers)):
-            if j != skip:
-                row = self._row(j)
-                t |= {row[7], row[7] + row[0]}
+        if S["clips"]:
+            for o, n, _ in self.clips or []:
+                t |= {o, o + n}
+        if S["layers"]:
+            for j in range(len(self.layers)):
+                if j != skip:
+                    row = self._row(j)
+                    t |= {row[7], row[7] + row[0]}
         return t
+
+    def _snapping(self):
+        return self.snap["on"] and not QtGui.QGuiApplication.queryKeyboardModifiers() & QtCore.Qt.AltModifier
 
     def _snap(self, edges, skip):
         """edges — края полоски (в кадрах). Ближайшая граница в пределах 7 px: (на сколько кадров сдвинуть, граница)."""
+        if not self._snapping():
+            return 0, None
         best = None
         for e in edges:
             for t in self._snap_targets(skip):
@@ -2715,6 +2900,20 @@ class Timeline(QtWidgets.QWidget):
         f = QtGui.QFont(self.font())
         f.setPixelSize(10)
         f.setBold(True)
+        moving = self.drag_trim is not None or (self.drag_layer is not None and self.drag_layer[6] == "h")
+        if moving and self._snapping():  # варианты привязки — пунктиром, та, к которой прилипло, — жёлтой чертой
+            skip = self.drag_trim[0] if self.drag_trim is not None else self.drag_layer[0]
+            guide = QtGui.QPen(C(ui.ACCENT), 1, QtCore.Qt.DashLine)
+            guide.setDashPattern([3, 4])
+            col = C(ui.ACCENT)
+            col.setAlpha(110)
+            guide.setColor(col)
+            p.setPen(guide)
+            for t in sorted(self._snap_targets(skip)):
+                x = self._bx(t)
+                if self.PAD - 6 <= x <= self.width() - self.PAD + 6 and t != self.snap_at:
+                    p.drawLine(QtCore.QPointF(x, top), QtCore.QPointF(x, h))
+            p.setPen(QtCore.Qt.NoPen)
         if self.snap_at is not None:
             p.fillRect(QtCore.QRectF(self._bx(self.snap_at) - 1, top - 4, 2, h - top + 4), C(ui.ACCENT))
         zone, label = None, None
@@ -2864,6 +3063,8 @@ class Timeline(QtWidgets.QWidget):
             if self.io:
                 m.addSeparator()
                 m.addAction("Clear In / Out", lambda: self.io_changed.emit(None, None))
+            m.addSeparator()
+            self.snap_menu(m)
             m.exec(e.globalPos())
             return
         k = self._in_layer(QtCore.QPointF(e.pos()))
@@ -3143,8 +3344,10 @@ class Timeline(QtWidgets.QWidget):
         i = self._idx(e.position().x())
         part = self._layer_part(e.position())
         hot = part if part and part[1] != "bar" else None
-        if hot != self.hover_layer:
+        row = part[0] if part else None
+        if hot != self.hover_layer or row != self.hover_row:
             self.hover_layer = hot
+            self.hover_row = row
             self.update()
         if (k := self._in_layer(e.position())) is not None:
             what = part[1] if part else None
@@ -3163,7 +3366,8 @@ class Timeline(QtWidgets.QWidget):
                              "chan": f"Channel: {chan} — channels and EXR layers (AOV) of this clip",
                              "info": "Metadata", "split": "Split compare — " + ("on" if split else "off"),
                              "adjust": f"Brightness {ev:+.1f} EV · opacity · blend mode",
-                             "trim_l": "Drag to trim the start of the layer", "trim_r": "Drag to trim the end of the layer"
+                             "trim_l": "Drag to trim the start of the layer · snaps to edges, Alt — no snapping",
+                             "trim_r": "Drag to trim the end of the layer · snaps to edges, Alt — no snapping"
                              }.get(what, f"{info}\n" + ("Drag up / down to reorder · right-click for settings"
                                                           if k >= len(self.layers) else
                                                           "Drag left / right to shift in time · up / down to reorder"
@@ -3238,6 +3442,7 @@ class Timeline(QtWidgets.QWidget):
     def leaveEvent(self, e):
         self.hover = None
         self.hover_layer = None
+        self.hover_row = None
         self.update()
 
     def wheelEvent(self, e):
@@ -3856,6 +4061,7 @@ class Player(QtWidgets.QMainWindow):
         self.draw_note = None  # комментарий, в который идут штрихи («+» или эскиз); Enter его закрывает
         self.viewer.badge_clicked.connect(self.badge_clicked)
         self.timeline = Timeline()
+        self.timeline.load_snap(self.settings)
         self.timeline.scrubbed.connect(self.scrub)
         self.timeline.clip_moved.connect(self.move_clip)
         self.timeline.clip_removed.connect(self.remove_clip)
@@ -3984,12 +4190,28 @@ class Player(QtWidgets.QMainWindow):
         self.chk_half.toggled.connect(self.params_changed)
 
         self.btn_info = ui.icon_button("info", "File info (Shift+I)", checkable=True)
+        self.audio = Audio(self)
+        self.btn_mute = ui.icon_button("volume", "Sound on / off  (Shift+M)", checkable=True)
+        self.btn_mute.toggled.connect(lambda *_: self.volume_changed())
+        self.vol = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.vol.setRange(0, 100)
+        self.vol.setFixedWidth(76)
+        self.vol.setFocusPolicy(QtCore.Qt.NoFocus)  # пробел остаётся за плеем
+        self.vol.setToolTip("Volume")
+        self.vol.setValue(int(self.settings.value("volume", 80)))
+        self.btn_mute.setChecked(str(self.settings.value("muted", "false")).lower() == "true")
+        self.vol.valueChanged.connect(lambda *_: self.volume_changed())
+        self.volume_changed()
+        if not self.audio.ok:
+            self.btn_mute.setEnabled(False)
+            self.vol.setEnabled(False)
+            self.btn_mute.setToolTip("Sound is not available in this build")
         self.btn_fit = ui.icon_button("zoom", "Fit to window — reset zoom and position (F)")
         self.btn_fit.clicked.connect(self.viewer.fit_view)
         ui.small(self.btn_info, self.btn_fit)
         self.btn_info.setChecked(self.settings.value("show_info", "false") == "true")
         self.btn_info.toggled.connect(self.toggle_info)
-        self.fps.valueChanged.connect(lambda *_: (self.update_info(), self.viewer.update()))
+        self.fps.valueChanged.connect(lambda *_: (self.update_info(), self.viewer.update(), self.speed_changed()))
         self.info_cache = {}
 
         # одна строка: [вторичные слева] [кадр ⏮ ◀ ▶ ▶ ⏭ таймкод — по центру] [вторичные справа];
@@ -4003,7 +4225,8 @@ class Player(QtWidgets.QMainWindow):
                              left=[hgroup(self.fps, self.speed, self.chk_loop, spacing=8, h=hs),
                                    hgroup(self.btn_in, self.btn_out, spacing=4, h=hs),
                                    hgroup(self.exposure, self.aov, self.channel, self.view, self.chk_half, spacing=6, h=hs)],
-                             right=[hgroup(self.matte, self.matte_op, spacing=4, h=hs),
+                             right=[hgroup(self.btn_mute, self.vol, spacing=4, h=hs),
+                                    hgroup(self.matte, self.matte_op, spacing=4, h=hs),
                                     hgroup(self.btn_fit, self.btn_info, spacing=4, h=hs),
                                     self.lbl_info],
                              optional=self.lbl_info)
@@ -4075,6 +4298,8 @@ class Player(QtWidgets.QMainWindow):
         m.addAction("New Comment", QtGui.QKeySequence("Ctrl+N"), self.new_note)
         m.addAction("Add Reference Image…", QtGui.QKeySequence("Ctrl+Shift+I"), lambda: self.add_ref_image(None))
         m.addAction("Paste Image as Reference", QtGui.QKeySequence.Paste, self.paste_ref_image)
+        sm = m.addMenu("Timeline Snapping")  # к чему липнут края слоёв; состояние — каждый раз свежее
+        sm.aboutToShow.connect(lambda sm=sm: self.timeline.fill_snap(sm))
         m.addAction("Drawing Panel", QtGui.QKeySequence("Ctrl+D"), lambda: self.draw_fold.set_open(not self.draw_fold.open))
         m.addAction("Comments Panel", QtGui.QKeySequence("Ctrl+P"), lambda: self.notes_fold.set_open(not self.notes_fold.open))
         m.addAction("Playlist Panel", QtGui.QKeySequence("Ctrl+L"), lambda: self.pl_fold.set_open(not self.pl_fold.open))
@@ -4297,6 +4522,8 @@ class Player(QtWidgets.QMainWindow):
         self.edit_log, self._erase_batch = [], []  # отмена — в пределах одного клипа
         if self.loader:
             self.loader.close()
+        if getattr(self, "src", None) is not src and hasattr(self, "audio"):
+            self.audio.unload()  # файл мог смениться — звук возьмём заново при плее
         self.src = src
         if fresh:
             self.clear_layers()
@@ -4679,6 +4906,8 @@ class Player(QtWidgets.QMainWindow):
         self.spin_frame.blockSignals(False)
         self.lbl_frame.setText(f"{i + 1} / {self.src.n}  {self.timecode(i)}")
         self.update_info()
+        if self.playing:
+            self.sync_audio()
         self.update_overlay()
         self.timeline.update()
 
@@ -4927,6 +5156,7 @@ class Player(QtWidgets.QMainWindow):
         m.addAction(f"Reset trim  ({L.trim_in} / {L.trim_out} fr)" if L.trim_in or L.trim_out else "Reset trim",
                     lambda: self.set_layer(L, trim_in=0, trim_out=0, offset=L.offset - L.trim_in)
                     ).setEnabled(bool(L.trim_in or L.trim_out))
+        self.timeline.snap_menu(m)
         m.addSeparator()
         m.addAction("Put at the start of the edit — plays before A", lambda: self.layer_to_edit(L, True))
         m.addAction("Put at the end of the edit — plays after A", lambda: self.layer_to_edit(L, False))
@@ -5330,18 +5560,56 @@ class Player(QtWidgets.QMainWindow):
             self.btn_play.setIcon(ui.icon("pause", ui.ON_ACCENT))
             self.next_due = time.perf_counter()
             self.shown_times.clear()
+            self._audio_frame = None
+            self.sync_audio(force=True)
             self.tick()
 
     def speed_changed(self, *_):
         if self.playing:
             self.next_due = time.perf_counter()
             self.shown_times.clear()
+            self.sync_audio(force=True)
+
+    def volume_changed(self):
+        muted = self.btn_mute.isChecked() or self.vol.value() == 0
+        v = self.vol.value() / 100.0
+        self.audio.set_volume(v * v, self.btn_mute.isChecked())  # квадрат — громкость на слух ровнее
+        self.btn_mute.setIcon(ui.icon("mute" if muted else "volume_low" if v < 0.5 else "volume",
+                                      ui.MUTED if muted else ui.TEXT))
+        self.settings.setValue("volume", self.vol.value())
+        self.settings.setValue("muted", "true" if self.btn_mute.isChecked() else "false")
+
+    def _audio_at(self, i):
+        """Какой файл и какая его секунда звучат на кадре i: (путь, секунда, родной fps) или (None, 0, 1)."""
+        src = self.src
+        if isinstance(src, CompositeSource):
+            k, j = src.locate(i)
+            src, i = src.clips[k], j
+        if isinstance(src, VideoSource):
+            return src.path, i / max(1e-6, src.fps), src.fps
+        return None, 0.0, 1.0
+
+    def sync_audio(self, force=False):
+        """Звук — за кадром на экране: при старте, смене клипа, петле, скачке; иначе — только если уехал."""
+        if not self.playing or not self.src:
+            return
+        path, sec, fps = self._audio_at(self.frame)
+        rate = self.fps.value() * (self.speed.currentData() or 1.0) / fps
+        prev = getattr(self, "_audio_frame", None)
+        jumped = force or prev is None or not (0 <= self.frame - prev <= 3 * max(1, getattr(self, "play_step", 1)))
+        self._audio_frame = self.frame
+        if force:
+            self.audio.play_at(path, sec, rate)
+        else:
+            self.audio.follow(path, sec, rate, jumped)
 
     def step_speed(self, d):
         self.speed.setCurrentIndex(max(0, min(self.speed.count() - 1, self.speed.currentIndex() + d)))
 
     def stop(self):
         self.playing = Loader.playing = False
+        if hasattr(self, "audio"):
+            self.audio.pause()
         for ld in [getattr(self, "loader", None)] + [getattr(L, "loader", None) for L in getattr(self, "layers", [])]:
             if ld:
                 ld.set_playhead(ld.playhead)  # разбудить: на паузе кадр под плейхедом снова первый
@@ -6074,6 +6342,9 @@ class Player(QtWidgets.QMainWindow):
         if e.key() == QtCore.Qt.Key_I and e.modifiers() & QtCore.Qt.ShiftModifier:
             self.btn_info.toggle()
             return
+        if e.key() == QtCore.Qt.Key_M and e.modifiers() & QtCore.Qt.ShiftModifier:
+            self.btn_mute.toggle()
+            return
         if e.key() == QtCore.Qt.Key_X and e.modifiers() & QtCore.Qt.AltModifier:
             self.set_io(None, None)
             return
@@ -6087,6 +6358,7 @@ class Player(QtWidgets.QMainWindow):
             super().keyPressEvent(e)
 
     def closeEvent(self, e):
+        self.audio.unload()
         self.save_notes()
         if self.loader:
             self.loader.close()

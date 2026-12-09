@@ -19,7 +19,7 @@ a = Analysis(
            (os.path.join(ROOT, "stickers"), "stickers")],  # набор стикеров для рисования
     excludes=[  # не нужны плееру — меньше размер
         "tkinter", "PySide6.QtWebEngineCore", "PySide6.QtWebEngineWidgets", "PySide6.QtQuick",
-        "PySide6.QtQml", "PySide6.Qt3DCore", "PySide6.QtMultimedia", "PySide6.QtCharts",
+        "PySide6.QtQml", "PySide6.Qt3DCore", "PySide6.QtCharts",
         "PySide6.QtDataVisualization", "PySide6.QtBluetooth", "PySide6.QtSql", "PySide6.QtTest",
         "matplotlib", "scipy", "pandas", "IPython",
     ],

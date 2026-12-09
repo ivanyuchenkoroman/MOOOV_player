@@ -556,6 +556,19 @@ def _draw(p, name):
             for a in range(8):
                 r = math.radians(a * 45)
                 p.drawLine(P(9 + 5.4 * math.cos(r), 9 + 5.4 * math.sin(r)), P(9 + 7 * math.cos(r), 9 + 7 * math.sin(r)))
+        elif name in ("volume", "volume_low", "mute"):  # динамик; волны — громкость, крестик — без звука
+            path = QtGui.QPainterPath(P(3, 7))
+            for q in ((5.8, 7), (9.5, 4), (9.5, 14), (5.8, 11), (3, 11)):
+                path.lineTo(P(*q))
+            path.closeSubpath()
+            p.drawPath(path)
+            if name == "mute":
+                p.drawLine(P(12, 7), P(16, 11))
+                p.drawLine(P(16, 7), P(12, 11))
+            else:
+                p.drawArc(QtCore.QRectF(8.5, 6, 6, 6), -50 * 16, 100 * 16)
+                if name == "volume":
+                    p.drawArc(QtCore.QRectF(7, 3.5, 10, 11), -55 * 16, 110 * 16)
         elif name == "list":  # плейлист: строки с точками
             for y in (5, 9, 13):
                 p.drawLine(P(7, y), P(15, y))
