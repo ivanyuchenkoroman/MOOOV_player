@@ -2392,6 +2392,7 @@ class Timeline(QtWidgets.QWidget):
     clip_removed = QtCore.Signal(int)
     layer_action = QtCore.Signal(int, str)  # (слой сверху вниз, действие) — крестик на полоске: remove
     layer_menu = QtCore.Signal(int, QtCore.QPoint)  # меню слоя (≡ или правый клик) в глобальной точке
+    editable = QtCore.Signal(bool)  # появились / пропали дорожки (слои или монтаж) — есть ли что монтировать
     layer_moved = QtCore.Signal(int, int)  # перетащили полоску: (откуда, куда), сверху вниз; нижняя полоска — A
     layer_mode = QtCore.Signal(int, QtCore.QPoint)  # клик по режиму на полоске — список режимов
     layer_opacity = QtCore.Signal(int, float)  # тянут прозрачность на полоске — вживую
@@ -2456,8 +2457,11 @@ class Timeline(QtWidgets.QWidget):
 
     def _fit_height(self):
         rows = (1 if self.clips or self.layers else 0) + len(self.layers)
-        extra = 1 if self.big else 0  # в монтаже — свободная дорожка снизу: есть куда нести полоску, видно полосу вида
-        self.setFixedHeight(self.BASE + self.LANE * (rows + extra) + (6 if self.big else 0))
+        if getattr(self, "_editable", None) != bool(rows):
+            self._editable = bool(rows)
+            self.editable.emit(bool(rows))
+        extra = 1 if self.big and rows else 0  # в монтаже — свободная дорожка снизу: есть куда нести полоску, видно полосу вида
+        self.setFixedHeight(self.BASE + self.LANE * (rows + extra) + (6 if extra else 0))
         self.update()
 
     def set_big(self, on):
@@ -4241,6 +4245,8 @@ class Player(QtWidgets.QMainWindow):
                                   "Mouse wheel over the timeline — zoom · middle button — pan · double middle-click — fit\n"
                                   "Drag a layer to move it, its edges to trim, down to the ends to put it in the edit")
         self.edit_fold.toggled.connect(self._toggle_edit_mode)
+        self.edit_fold.hide()  # полоска Edit — только когда есть что монтировать: слои или несколько клипов
+        self.timeline.editable.connect(self.edit_fold.setVisible)
         self.notes_fold.toggled.connect(lambda on: self._fold(self.panel, "fold_notes", on))
 
         self.playlist = pl.PlaylistPanel(probe_media)
