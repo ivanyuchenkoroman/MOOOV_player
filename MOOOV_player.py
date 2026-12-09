@@ -2283,7 +2283,8 @@ class Viewer(QOpenGLWidget):
 
 
 class Timeline(QtWidgets.QWidget):
-    """Слайдер-линейка: номера кадров, кэш, плейхед. Клик/драг — перемотка, колесо — по кадру."""
+    """Слайдер-линейка: номера кадров, кэш, плейхед. Клик/драг — перемотка, колесо — масштаб,
+    средняя кнопка — двигать увеличенный вид (двойной щелчок — весь клип), Ctrl+колесо — по кадру."""
     scrubbed = QtCore.Signal(int)
     clip_moved = QtCore.Signal(int, int)  # (клип, новая позиция-«щель»)
     clip_removed = QtCore.Signal(int)
@@ -2326,6 +2327,12 @@ class Timeline(QtWidgets.QWidget):
         self.drag_x0 = self.drag_x = 0.0
         self.io = None  # (вход, выход) — кусок, который смотрим; None — весь клип
         self.drag_io = None  # 0 — тащим вход, 1 — выход
+        self.zoom = 1.0  # масштаб: 1 — весь клип по ширине; больше — крупнее (колесо над таймлайном)
+        self.v0 = 0.0  # первый видимый кадр (дробный) при масштабе
+        self._pan = None  # (x нажатия, v0 до) — тянем средней кнопкой
+        self._last_frame = 0  # плейхед ушёл за край вида — вид догоняет его страницей
+        self.big = False  # режим монтажа (панель Edit): дорожки слоёв выше, текст крупнее
+        self.LANE, self.BAR, self.FONT = 20, 16, 10  # шаг дорожек, высота полоски, размер текста на полосках
         self.setFixedHeight(self.BASE)
         self.setMouseTracking(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
@@ -2344,8 +2351,66 @@ class Timeline(QtWidgets.QWidget):
 
     def _fit_height(self):
         rows = (1 if self.clips or self.layers else 0) + len(self.layers)
-        self.setFixedHeight(self.BASE + self.LANE * rows)
+        extra = 1 if self.big else 0  # в монтаже — свободная дорожка снизу: есть куда нести полоску, видно полосу вида
+        self.setFixedHeight(self.BASE + self.LANE * (rows + extra) + (6 if self.big else 0))
         self.update()
+
+    def set_big(self, on):
+        """Режим монтажа: дорожки слоёв и клипов крупнее — удобнее резать, двигать, тянуть края."""
+        self.big = on
+        self.LANE, self.BAR, self.FONT = (32, 26, 11) if on else (20, 16, 10)
+        self._fit_height()
+
+    # ---- масштаб и сдвиг вида
+    def _vis(self):
+        """Сколько кадров видно по ширине."""
+        return self.n / max(1.0, self.zoom)
+
+    def _zoom_max(self):
+        return max(1.0, 80.0 * self.n / max(1.0, self.width() - 2 * self.PAD))  # кадр — не шире 80 px
+
+    def _clamp_view(self):
+        self.zoom = max(1.0, min(self._zoom_max(), self.zoom))
+        self.v0 = max(0.0, min(self.n - self._vis(), self.v0)) if self.zoom > 1.0 else 0.0
+
+    def zoom_at(self, x, factor):
+        """Масштаб вокруг точки x: кадр под мышью остаётся под мышью."""
+        f_at = (x - self.PAD) / max(1e-6, self._cw()) + self.v0
+        self.zoom *= factor
+        self.zoom = max(1.0, min(self._zoom_max(), self.zoom))
+        self.v0 = f_at - (x - self.PAD) / max(1e-6, self._cw())
+        self._clamp_view()
+        self.update()
+
+    def fit_all(self):
+        self.zoom, self.v0 = 1.0, 0.0
+        self.update()
+
+    def _follow(self):
+        """Плейхед сменился и ушёл за край увеличенного вида — перелистнуть вид к нему."""
+        if self.frame == self._last_frame:
+            return
+        self._last_frame = self.frame
+        if self.zoom <= 1.0 or self._pan is not None:
+            return
+        vis = self._vis()
+        if self.frame < self.v0 or self.frame + 1 > self.v0 + vis:
+            self.v0 = self.frame - vis * 0.1 if self.frame >= self.v0 else self.frame - vis * 0.9
+            self._clamp_view()
+
+    def _paint_viewbar(self, p):
+        """Увеличено: тонкая полоса внизу — какая часть клипа сейчас видна."""
+        if self.zoom <= 1.0:
+            return
+        y = self.height() - 5.0
+        full = QtCore.QRectF(self.PAD, y, self.width() - 2 * self.PAD, 3)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(ui.SURFACE))
+        p.drawRoundedRect(full, 1.5, 1.5)
+        a = full.left() + full.width() * self.v0 / self.n
+        b = full.left() + full.width() * min(self.n, self.v0 + self._vis()) / self.n
+        p.setBrush(QtGui.QColor(ui.BORDER_HI))
+        p.drawRoundedRect(QtCore.QRectF(a, y, max(6.0, b - a), 3), 1.5, 1.5)
 
     def _lane_y(self):
         """Дорожка клипов A (в монтаже); слои стопкой над ней."""
@@ -2374,7 +2439,7 @@ class Timeline(QtWidgets.QWidget):
         a, b = self._span(k)
         cw = self._cw()
         x0, x1 = self._x(a) - cw / 2, self._x(b) + cw / 2
-        return QtCore.QRectF(x0 + 1.5, self.BASE - 2.0 + self.LANE * k, max(4.0, x1 - x0 - 3), 16)
+        return QtCore.QRectF(x0 + 1.5, self.BASE - 2.0 + self.LANE * k, max(4.0, x1 - x0 - 3), self.BAR)
 
     def _in_layer(self, pos):
         """Номер полоски под курсором (сверху вниз; len(layers) — A) или None."""
@@ -2397,6 +2462,7 @@ class Timeline(QtWidgets.QWidget):
             p.drawText(QtCore.QRectF(r.left() + 3, r.top(), 12, r.height()), QtCore.Qt.AlignCenter, tag)
             x = r.left() + 20
         p.setPen(C(ui.MUTED if off else ui.TEXT if cur else ui.DIM))
+        x = max(x, self.PAD + 4.0)  # увеличено и начало полоски за краем вида — имя прижато к краю, его видно
         right = r.right() - 8 if text_right is None else text_right
         tr = QtCore.QRectF(x, r.top(), max(0.0, right - x), r.height())
         p.drawText(tr, QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft,
@@ -2405,7 +2471,7 @@ class Timeline(QtWidgets.QWidget):
     def _paint_layers(self, p):
         """Слои стопкой над A (верхний — сверху), A — нижней полоской; короткий слой дальше — пунктир."""
         f = QtGui.QFont(self.font())
-        f.setPixelSize(10)
+        f.setPixelSize(self.FONT)
         p.setFont(f)
         fm = QtGui.QFontMetricsF(f)
         cw = self._cw()
@@ -2589,7 +2655,7 @@ class Timeline(QtWidgets.QWidget):
 
     def _bx(self, f):
         """x границы перед кадром f (между f-1 и f)."""
-        return self.PAD + self._cw() * f
+        return self.PAD + self._cw() * (f - self.v0)
 
     def _snap_targets(self, skip):
         """Границы, к которым липнут края полосок: начало и конец A, In / Out, плейхед, стыки клипов, края других слоёв."""
@@ -2629,7 +2695,7 @@ class Timeline(QtWidgets.QWidget):
             return "start", 0
         if pos.x() > self.width() - self.EDGE_DROP:
             return "end", 0
-        f = max(0, min(self.n - 1, int(round((pos.x() - self.PAD) / max(1e-6, self._cw())))))
+        f = max(0, min(self.n - 1, int(round(self._fx(pos.x())))))
         if abs(self._bx(f) - self._bx(self.frame)) <= 7:  # к плейхеду липнет,
             f = self.frame
         elif pos.x() < self.EDGE_DROP + 16:  # у самой зоны «в начало» — с первого кадра
@@ -2744,7 +2810,7 @@ class Timeline(QtWidgets.QWidget):
         o, n, _ = self.clips[k]
         cw = self._cw()
         x0, x1 = self._x(o) - cw / 2, self._x(o + n - 1) + cw / 2
-        return QtCore.QRectF(x0 + 1.5, self._lane_y(), max(4.0, x1 - x0 - 3), 16)
+        return QtCore.QRectF(x0 + 1.5, self._lane_y(), max(4.0, x1 - x0 - 3), self.BAR)
 
     def _slot_at(self, x):
         """Куда встанет перетаскиваемый клип: число клипов, чья середина левее курсора."""
@@ -2753,7 +2819,7 @@ class Timeline(QtWidgets.QWidget):
     def _paint_lane(self, p):
         C = QtGui.QColor
         f = QtGui.QFont(self.font())
-        f.setPixelSize(10)
+        f.setPixelSize(self.FONT)
         p.setFont(f)
         fm = QtGui.QFontMetricsF(f)
         dragging = self.drag_clip is not None and abs(self.drag_x - self.drag_x0) >= 4
@@ -2785,7 +2851,7 @@ class Timeline(QtWidgets.QWidget):
                 xs = self._clip_rect(slot).left() - 1.5
             else:
                 xs = self._clip_rect(len(self.clips) - 1).right() + 1.5
-            p.fillRect(QtCore.QRectF(xs - 1, self._lane_y() - 3, 2, 22), C(ui.ACCENT))
+            p.fillRect(QtCore.QRectF(xs - 1, self._lane_y() - 3, 2, self.BAR + 6), C(ui.ACCENT))
         C = QtGui.QColor
 
     def contextMenuEvent(self, e):
@@ -2815,13 +2881,17 @@ class Timeline(QtWidgets.QWidget):
         m.exec(e.globalPos())
 
     def _cw(self):
-        return (self.width() - 2 * self.PAD) / self.n
+        return (self.width() - 2 * self.PAD) * max(1.0, self.zoom) / self.n
 
     def _x(self, i):
-        return self.PAD + self._cw() * (i + 0.5)
+        return self.PAD + self._cw() * (i + 0.5 - self.v0)
+
+    def _fx(self, x):
+        """Дробный кадр под точкой x."""
+        return (x - self.PAD) / max(1e-6, self._cw()) + self.v0
 
     def _idx(self, x):
-        return max(0, min(self.n - 1, int((x - self.PAD) / max(1e-6, self._cw()))))
+        return max(0, min(self.n - 1, int(self._fx(x))))
 
     def paintEvent(self, e):
         p = QtGui.QPainter(self)
@@ -2829,6 +2899,8 @@ class Timeline(QtWidgets.QWidget):
         w, h = self.width(), self.height()
         C = QtGui.QColor
         p.fillRect(self.rect(), C(ui.BG))
+        self._clamp_view()
+        self._follow()
         cw = self._cw()
         top, bot = 20.0, self.BASE - 7.0  # дорожка
         track = QtCore.QRectF(self.PAD - 4, top, w - 2 * self.PAD + 8, bot - top)
@@ -2863,12 +2935,14 @@ class Timeline(QtWidgets.QWidget):
             step = st
             if st * cw >= label_w:
                 break
+        lo = max(0, int(self.v0) - 1)
+        hi = min(self.n, int(self.v0 + self._vis()) + 2)  # только видимые кадры
         if cw >= 5:
-            for i in range(self.n):
+            for i in range(lo, hi):
                 p.fillRect(QtCore.QRectF(self._x(i) - 0.5, top, 1, 4), C(255, 255, 255, 28))
-        for i in range(self.n):
+        for i in range(lo, hi):
             if self.numbers[i] % step:
-                if i != 0 or (step - self.numbers[0] % step) * cw < label_w:
+                if i != lo or (step - self.numbers[lo] % step) * cw < label_w:
                     continue
             x = self._x(i)
             p.fillRect(QtCore.QRectF(x - 0.5, top, 1, 7), C(255, 255, 255, 60))
@@ -2886,7 +2960,7 @@ class Timeline(QtWidgets.QWidget):
         cache_col = C(ui.CACHE)
         cache_col.setAlpha(190)
         for i in self.cached:
-            p.fillRect(QtCore.QRectF(self.PAD + cw * i, bot - 3, max(1.0, cw + 0.3), 2), cache_col)
+            p.fillRect(QtCore.QRectF(self.PAD + cw * (i - self.v0), bot - 3, max(1.0, cw + 0.3), 2), cache_col)
 
         # текущий кадр: мягкая подсветка ячейки
         if cw >= 3:
@@ -2921,12 +2995,20 @@ class Timeline(QtWidgets.QWidget):
             self._paint_lane(p)
         if self.layers:
             self._paint_layers(p)
-        if self.clips or self.layers:
+        if self.zoom > 1.0:  # увеличено: полоски, ушедшие за край вида, не вылезают на поля
+            for r in (QtCore.QRectF(0, top - 2, self.PAD - 5, h), QtCore.QRectF(w - self.PAD + 5, top - 2, self.PAD, h)):
+                p.fillRect(r, C(ui.BG))
+            self._paint_viewbar(p)
+        if (self.clips or self.layers) and self.PAD - 6 <= x0 <= w - self.PAD + 6:
             p.fillRect(QtCore.QRectF(x0 - 0.5, bot, 1, h - bot), C(ui.ACCENT))  # плейхед сквозь дорожки
             p.setPen(QtCore.Qt.NoPen)
             p.setBrush(orange)
 
         # плейхед: тонкая линия + плашка с номером и «носиком»
+        if not (self.PAD - 6 <= x0 <= w - self.PAD + 6):  # увеличено и плейхед за краем вида
+            self._paint_hints(p, top)
+            p.end()
+            return
         p.fillRect(QtCore.QRectF(x0 - 1, top - 2, 2, bot - top + 4), orange)
         p.setBrush(orange)
         p.drawRoundedRect(pill, ph / 2, ph / 2)
@@ -2940,6 +3022,10 @@ class Timeline(QtWidgets.QWidget):
         p.end()
 
     def mousePressEvent(self, e):
+        if e.button() == QtCore.Qt.MiddleButton:  # средняя кнопка — двигать увеличенный вид
+            self._pan = (e.position().x(), self.v0)
+            self.setCursor(QtCore.Qt.ClosedHandCursor)
+            return
         if e.button() == QtCore.Qt.LeftButton and self._io_edge(e.position()) is not None:
             self.drag_io = self._io_edge(e.position())
             return
@@ -2982,9 +3068,21 @@ class Timeline(QtWidgets.QWidget):
         if e.button() == QtCore.Qt.LeftButton:
             self.scrubbed.emit(self._idx(e.position().x()))
 
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == QtCore.Qt.MiddleButton:  # двойной средней — весь клип
+            self.fit_all()
+            return
+        super().mouseDoubleClickEvent(e)
+
     def mouseMoveEvent(self, e):
+        if self._pan is not None:
+            x0, v00 = self._pan
+            self.v0 = v00 - (e.position().x() - x0) / max(1e-6, self._cw())
+            self._clamp_view()
+            self.update()
+            return
         if self.drag_io is not None:  # тащим скобку: граница — между кадрами
-            k = int(round((e.position().x() - self.PAD) / max(1e-6, self._cw())))
+            k = int(round(self._fx(e.position().x())))
             a, b = self.io
             if self.drag_io == 0:
                 a = max(0, min(b, k))
@@ -3094,6 +3192,10 @@ class Timeline(QtWidgets.QWidget):
             self.update()
 
     def mouseReleaseEvent(self, e):
+        if self._pan is not None and e.button() == QtCore.Qt.MiddleButton:
+            self._pan = None
+            self.setCursor(QtCore.Qt.PointingHandCursor)
+            return
         if self.drag_io is not None:
             self.drag_io = None
             return
@@ -3139,9 +3241,22 @@ class Timeline(QtWidgets.QWidget):
         self.update()
 
     def wheelEvent(self, e):
-        d = e.angleDelta().y() or e.angleDelta().x()
-        if d:
-            self.scrubbed.emit(max(0, min(self.n - 1, self.frame + (-1 if d > 0 else 1))))
+        """Колесо — масштаб вокруг мыши; Shift+колесо (или жест вбок) — сдвиг вида; Ctrl+колесо — по кадру."""
+        dy, dx = e.angleDelta().y(), e.angleDelta().x()
+        mods = e.modifiers()
+        if mods & (QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier):
+            d = dy or dx
+            if d:
+                self.scrubbed.emit(max(0, min(self.n - 1, self.frame + (-1 if d > 0 else 1))))
+            return
+        if mods & QtCore.Qt.ShiftModifier or (dx and abs(dx) > abs(dy)):
+            d = dx or dy
+            self.v0 -= d / 120 * self._vis() * 0.1
+            self._clamp_view()
+            self.update()
+            return
+        if dy:
+            self.zoom_at(e.position().x(), 1.0015 ** dy)
 
 
 class FlowLayout(QtWidgets.QLayout):
@@ -3898,6 +4013,11 @@ class Player(QtWidgets.QMainWindow):
         self.draw_fold = Fold("Draw")
         self.notes_fold = Fold("Comments", vertical=True)
         self.draw_fold.toggled.connect(lambda on: self._fold(self.draw_bar, "fold_draw", on))
+        self.edit_fold = Fold("Edit")  # режим монтажа: крупный таймлайн для слоёв и клипов
+        self.edit_fold.setToolTip("Edit mode: bigger timeline for layers and clips\n"
+                                  "Mouse wheel over the timeline — zoom · middle button — pan · double middle-click — fit\n"
+                                  "Drag a layer to move it, its edges to trim, down to the ends to put it in the edit")
+        self.edit_fold.toggled.connect(self._toggle_edit_mode)
         self.notes_fold.toggled.connect(lambda on: self._fold(self.panel, "fold_notes", on))
 
         self.playlist = pl.PlaylistPanel(probe_media)
@@ -3918,6 +4038,7 @@ class Player(QtWidgets.QMainWindow):
         lay.addWidget(self.draw_fold)
         lay.addWidget(self.draw_bar)
         lay.addWidget(self.viewer, 1)
+        lay.addWidget(self.edit_fold)
         lay.addWidget(self.timeline)
         lay.addWidget(bottom)
         central = QtWidgets.QWidget()
@@ -3935,6 +4056,7 @@ class Player(QtWidgets.QMainWindow):
         self.panel.hide()
         self.draw_fold.set_open(False)
         self.notes_fold.set_open(False)
+        self.edit_fold.set_open(self.settings.value("fold_edit", "false") == "true")
         # плейлист помним: открыт ли он был в прошлый раз
         self.playlist.hide()
         self.pl_fold.set_open(self.settings.value("fold_playlist", "false") == "true")
@@ -4052,6 +4174,10 @@ class Player(QtWidgets.QMainWindow):
         self.open_paths([path])
 
     # ---- playlist
+    def _toggle_edit_mode(self, on):
+        self.timeline.set_big(on)
+        self.settings.setValue("fold_edit", "true" if on else "false")
+
     def _toggle_playlist(self, on):
         self.playlist.setVisible(on)
         self.settings.setValue("fold_playlist", "true" if on else "false")
