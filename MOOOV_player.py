@@ -3677,7 +3677,7 @@ def hgroup(*widgets, spacing=6, h=None):
 class NoteCard(QtWidgets.QFrame):
     """Карточка комментария в правой панели. Клик — выбрать и перейти на кадр,
     двойной клик — редактировать текст прямо в карточке (обводится рамкой),
-    нажать и провести влево-вправо — важность 0…5 (подсветка от серого к красному)."""
+    шкала из 5 рисок внизу справа — важность 0…5: клик по риске или протяжка по шкале (подсветка от серого к красному)."""
     clicked = QtCore.Signal(object)
     priority_set = QtCore.Signal(object, int)  # (заметка, важность до протяжки) — протяжку закончили
     edited = QtCore.Signal(object)
@@ -3691,10 +3691,10 @@ class NoteCard(QtWidgets.QFrame):
         self.selected = False
         self._press = None  # (x нажатия, важность до) — может стать протяжкой важности
         self._dragging = False
-        self.setToolTip("Click — go to the frame · double-click — edit\n"
-                        "Press and drag left ↔ right — importance (grey → red)")
+        self._hover_lv = None  # мышь над шкалой: какой уровень станет по клику
+        self.setMouseTracking(True)
         v = QtWidgets.QVBoxLayout(self)
-        v.setContentsMargins(10, 8, 10, 8)
+        v.setContentsMargins(10, 8, 10, 18)  # снизу — полоска под шкалу важности
         v.setSpacing(4)
         self.head = QtWidgets.QLabel(f"<b>{num}.</b>&nbsp; {header}")
         self.head.setWordWrap(True)
@@ -3795,45 +3795,70 @@ class NoteCard(QtWidgets.QFrame):
                 self.finish_edit()
         return False
 
-    DRAG_START = 8  # px вбок — это уже протяжка важности, а не клик
+    SEG, GAP = 13.0, 4.0  # риски шкалы важности
+
+    def _meter(self):
+        """Прямоугольник шкалы (5 рисок) внизу справа."""
+        w = ann.PRIORITY_MAX * (self.SEG + self.GAP) - self.GAP
+        return QtCore.QRectF(self.width() - 12 - w, self.height() - 11, w, 4)
+
+    def _meter_hit(self, pos):
+        """Зона, где мышь задаёт важность: шкала с запасом (левее первой риски — «0»)."""
+        m = self._meter()
+        return m.adjusted(-14, -7, 6, 7).contains(pos)
+
+    def _level_at(self, x):
+        m = self._meter()
+        if x < m.left():
+            return 0
+        return max(1, min(ann.PRIORITY_MAX, int((x - m.left()) // (self.SEG + self.GAP)) + 1))
 
     def mousePressEvent(self, e):
         if not self.editing:
             clear_focus()  # закончить редактирование другой карточки
-        if e.button() == QtCore.Qt.LeftButton and not self.editing:
-            self._press = (e.position().x(), self.note.priority)
+        if e.button() == QtCore.Qt.LeftButton and not self.editing and self._meter_hit(e.position()):
+            old = self.note.priority  # шкала важности: карточку не выбираем, на кадр не прыгаем
+            lv = self._level_at(e.position().x())
+            self._press = (old, lv)
+            self.note.priority = 0 if lv == old else lv  # клик по горящей верхней риске — снять важность
+            self._dragging = False
+            self.update()
+            return
         self.clicked.emit(self.note)
 
-    def _level_at(self, x):
-        """Важность по x: левый край — 0, правый — 5, ровными ступенями."""
-        w = max(1.0, self.width() - 16.0)
-        return max(0, min(ann.PRIORITY_MAX, int(round((x - 8.0) / w * ann.PRIORITY_MAX))))
-
     def mouseMoveEvent(self, e):
-        if self._press is None:
-            return
-        x = e.position().x()
-        if not self._dragging and abs(x - self._press[0]) >= self.DRAG_START:
-            self._dragging = True
-            self.setCursor(QtCore.Qt.SizeHorCursor)
-        if self._dragging:
-            lv = self._level_at(x)
-            if lv != self.note.priority:
+        pos = e.position()
+        if self._press is not None:  # тянем по шкале
+            lv = self._level_at(pos.x())
+            if lv != self._press[1]:
+                self._dragging = True
+            if self._dragging and lv != self.note.priority:
                 self.note.priority = lv
                 self.update()
+            return
+        hv = self._level_at(pos.x()) if self._meter_hit(pos) else None
+        if hv != self._hover_lv:
+            self._hover_lv = hv
+            self.setCursor(QtCore.Qt.PointingHandCursor if hv is not None else QtCore.Qt.ArrowCursor)
+            self.setToolTip("Importance — click a mark or drag along the marks · click the lit top mark to clear"
+                            if hv is not None else "")
+            self.update()
+
+    def leaveEvent(self, e):
+        if self._hover_lv is not None:
+            self._hover_lv = None
+            self.unsetCursor()
+            self.update()
 
     def mouseReleaseEvent(self, e):
-        press, dragging = self._press, self._dragging
+        press = self._press
         self._press, self._dragging = None, False
-        self.unsetCursor()
-        if dragging and press and self.note.priority != press[1]:
-            self.priority_set.emit(self.note, press[1])
+        if press and self.note.priority != press[0]:
+            self.priority_set.emit(self.note, press[0])
 
     def paintEvent(self, e):
         super().paintEvent(e)  # фон и рамка из стиля
         lv = self.note.priority
-        if lv <= 0 and not self._dragging:
-            return
         p = QtGui.QPainter(self)
         p.setRenderHint(QtGui.QPainter.Antialiasing)
         r = QtCore.QRectF(self.rect()).adjusted(1, 1, -1, -1)
@@ -3853,15 +3878,21 @@ class NoteCard(QtWidgets.QFrame):
             g.setColorAt(0.35 + 0.13 * lv, c2)
             p.fillRect(r, g)
             p.fillRect(QtCore.QRectF(r.left(), r.top(), 3, r.height()), c)  # полоска слева — цвет важности
-        # шкала из 5 рисок внизу справа: сколько горит — такая важность
-        seg, gap = 9.0, 3.0
-        x0 = r.right() - 10 - ann.PRIORITY_MAX * (seg + gap) + gap
-        y = r.bottom() - 7
+        # шкала из 5 рисок внизу справа: сколько горит — такая важность; под мышью — что будет по клику
+        m = self._meter()
+        hv = self._hover_lv if self._press is None else None
         p.setPen(QtCore.Qt.NoPen)
         for k in range(1, ann.PRIORITY_MAX + 1):
-            col = ann.priority_color(k) if k <= lv else QtGui.QColor(255, 255, 255, 40)
+            rr = QtCore.QRectF(m.left() + (k - 1) * (self.SEG + self.GAP), m.top(), self.SEG, m.height())
+            if hv is not None and k <= hv:
+                col = ann.priority_color(k)
+                col.setAlpha(170)
+            elif k <= lv:
+                col = ann.priority_color(k)
+            else:
+                col = QtGui.QColor(255, 255, 255, 70 if hv is not None else 34)
             p.setBrush(col)
-            p.drawRoundedRect(QtCore.QRectF(x0 + (k - 1) * (seg + gap), y, seg, 3), 1.5, 1.5)
+            p.drawRoundedRect(rr, 2, 2)
         p.end()
 
     def mouseDoubleClickEvent(self, e):
