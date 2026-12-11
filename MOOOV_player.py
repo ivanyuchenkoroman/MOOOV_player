@@ -4944,9 +4944,53 @@ class Player(QtWidgets.QMainWindow):
             a.setChecked(abs(self.qc_thr - t) < 1e-6)
             a.triggered.connect(lambda _=False, t=t: self.set_qc_thr(t))
             g2.addAction(a)
-        hint = m.addAction("Difference with plate: add the plate as a layer, mode Difference")
-        hint.setEnabled(False)
+        m.addSeparator()
+        diff = self._plate_layer()
+        if self.layers:  # слой уже есть — можно взять его или загрузить другой плейт
+            sub = m.addMenu("Difference with plate")
+            for L in reversed(self.layers):
+                a = sub.addAction(L.name)
+                a.setCheckable(True)
+                a.setChecked(L is diff)
+                a.triggered.connect(lambda _=False, L=L: self.plate_diff(L))
+            sub.addSeparator()
+            sub.addAction("Load plate…", self.load_plate)
+            if diff is not None:
+                sub.addAction("Turn off difference", lambda: self.set_layer(diff, mode="Normal"))
+        else:
+            m.addAction("Difference with plate — load plate…", self.load_plate)
         m.exec(self.btn_qc.mapToGlobal(QtCore.QPoint(0, -m.sizeHint().height() - 4)))
+
+    def _plate_layer(self):
+        """Слой, который сейчас вычитается из кадра (режим Difference), или None."""
+        return next((L for L in reversed(self.layers) if L.mode == "Difference" and L.visible), None)
+
+    def load_plate(self):
+        """Сравнение с плейтом: выбрать плейт (кадр секвенции или видео) — он ляжет слоем в режиме Difference."""
+        if not self.src:
+            return
+        here = getattr(self.src, "sidecar", None) or getattr(self.src, "path", None) or ""
+        start = os.path.dirname(os.path.dirname(here)) if here else ""  # на папку выше рендера — рядом обычно plate
+        exts = " ".join("*" + e for e in sorted(IMG_EXT | VID_EXT))
+        p, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load plate — difference with the comp", start,
+                                                     f"Media ({exts});;All files (*)")
+        if not p:
+            return
+        n = len(self.layers)
+        self.add_layers(self._load([p]))
+        if len(self.layers) > n:
+            self.plate_diff(self.layers[-1])
+
+    def plate_diff(self, L):
+        """Слой — плейт: режим Difference, 100 %, без шторки; проверку QC выключаем (иначе вычиталась бы маска)."""
+        for o in self.layers:
+            if o is not L and o.mode == "Difference":
+                self.set_layer(o, mode="Normal")
+        self.set_layer(L, mode="Difference", opacity=1.0, split=False, visible=True)
+        if self.qc_mode:
+            self.set_qc(None)
+        self.statusBar().showMessage(f"Difference with plate: {L.name} — black = same, bright = changed "
+                                     "(raise EV to see small differences)", 6000)
 
     def set_qc_thr(self, t):
         self.qc_thr = t
