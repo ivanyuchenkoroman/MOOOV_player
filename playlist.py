@@ -32,8 +32,13 @@ def norm(p):
     return os.path.normcase(os.path.abspath(p))
 
 
+SESSION_NAME = "Opened — not saved"
+
+
 class Playlists:
-    """{"current": k, "lists": [{"name": str, "items": [path, ...]}]}"""
+    """{"current": k, "lists": [{"name": str, "items": [path, ...]}]}.
+    Первый список — «сессия» ("session": true): сюда сами попадают открытые файлы; при новом запуске
+    плеера он начинается пустым, пока его не сохранят как обычный плейлист (Save as Playlist…)."""
 
     def __init__(self):
         self.path = os.path.join(data_dir(), "playlists.json")
@@ -42,14 +47,26 @@ class Playlists:
         try:
             with open(self.path, encoding="utf-8") as f:
                 d = json.load(f)
-            self.lists = [{"name": str(x.get("name") or "Playlist"), "items": [str(p) for p in x.get("items", [])]}
+            self.lists = [{"name": str(x.get("name") or "Playlist"), "items": [str(p) for p in x.get("items", [])],
+                           **({"session": True} if x.get("session") else {})}
                           for x in d.get("lists", [])]
             self.current = int(d.get("current", 0))
         except (OSError, ValueError, TypeError, AttributeError):
             pass
+        cur = self.lists[self.current] if 0 <= self.current < len(self.lists) else None
+        self.lists = [x for x in self.lists if not x.get("session")]
         if not self.lists:
             self.lists = [{"name": "Playlist 1", "items": []}]
-        self.current = max(0, min(self.current, len(self.lists) - 1))
+        # новая сессия: список открытых — заново пустой, первым
+        self.lists.insert(0, {"name": SESSION_NAME, "items": [], "session": True})
+        self.current = self.lists.index(cur) if cur in self.lists else 0
+
+    @property
+    def session(self):
+        return self.lists[0]
+
+    def is_session(self, k=None):
+        return bool(self.lists[self.current if k is None else k].get("session"))
 
     @property
     def items(self):
@@ -65,8 +82,8 @@ class Playlists:
             json.dump({"current": self.current, "lists": self.lists}, f, ensure_ascii=False, indent=1)
         os.replace(tmp, self.path)
 
-    def new(self, name):
-        self.lists.append({"name": name, "items": []})
+    def new(self, name, items=()):
+        self.lists.append({"name": name, "items": list(items)})
         self.current = len(self.lists) - 1
 
     def free_name(self):
@@ -344,6 +361,8 @@ class PlaylistPanel(QtWidgets.QFrame):
         self.combo.blockSignals(True)
         self.combo.clear()
         self.combo.addItems([x["name"] for x in self.store.lists])
+        self.combo.setItemData(0, "Files you opened this session — cleared when the player restarts.\n"
+                                  "⋯ → Save as Playlist… to keep them", QtCore.Qt.ToolTipRole)
         self.combo.setCurrentIndex(self.store.current)
         self.combo.blockSignals(False)
         self.view.clear()
@@ -420,6 +439,34 @@ class PlaylistPanel(QtWidgets.QFrame):
             self.view.scrollToItem(self.view.item(k))
         self._update_state()
 
+    def note_opened(self, paths):
+        """Открыли файлы мимо плейлиста — они в «Opened»; список показываем, если их нет в текущем."""
+        paths = [p for p in paths if p]
+        if not paths:
+            return
+        keys = {self.key_fn(p) for p in self.store.items}
+        here = all(self.key_fn(p) in keys for p in paths)
+        sess = self.store.session["items"]
+        have = {self.key_fn(p) for p in sess}
+        for p in paths:
+            k = self.key_fn(p)
+            if k not in have:
+                have.add(k)
+                sess.append(p)
+        if not here:
+            self.store.current = 0
+        self._save()
+        self.reload()
+
+    def save_session(self):
+        """Сохранить список открытых как обычный плейлист — он останется и после перезапуска."""
+        name, ok = QtWidgets.QInputDialog.getText(self, "Save as Playlist", "Name:", text=self.store.free_name())
+        if ok and name.strip():
+            self.store.new(name.strip(), self.store.session["items"])
+            self.store.session["items"] = []
+            self._save()
+            self.reload()
+
     # ---- правка списка
     def insert_paths(self, paths, row=None):
         have = {self.key_fn(p) for p in self.store.items}
@@ -485,15 +532,19 @@ class PlaylistPanel(QtWidgets.QFrame):
         m.addAction("Add Files…", self.add_files_requested.emit)
         m.addAction("Add What's Playing", self.add_current_requested.emit)
         m.addSeparator()
+        sess = self.store.is_session()
+        if sess:
+            a = m.addAction("Save as Playlist…", self.save_session)
+            a.setEnabled(bool(self.store.items))
         m.addAction("New Playlist", self.new_playlist)
-        m.addAction("Rename Playlist…", self.rename_playlist)
+        m.addAction("Rename Playlist…", self.rename_playlist).setEnabled(not sess)
         a = m.addAction("Play All on Timeline", lambda: self.timeline_requested.emit(list(self.store.items)))
         a.setEnabled(len(self.store.items) > 1)
         m.addSeparator()
         a = m.addAction("Clear Playlist", self.clear_playlist)
         a.setEnabled(bool(self.store.items))
         a = m.addAction("Delete Playlist", self.delete_playlist)
-        a.setEnabled(len(self.store.lists) > 1)
+        a.setEnabled(len(self.store.lists) > 2 and not sess)
         m.exec(self.btn_more.mapToGlobal(QtCore.QPoint(0, self.btn_more.height() + 4)))
 
     def new_playlist(self):
@@ -518,7 +569,7 @@ class PlaylistPanel(QtWidgets.QFrame):
             self.reload()
 
     def delete_playlist(self):
-        if len(self.store.lists) < 2:
+        if len(self.store.lists) < 3 or self.store.is_session():
             return
         if QtWidgets.QMessageBox.question(self, "MOOOV_player", f"Delete playlist “{self.store.name}”?\n"
                                           "The files themselves stay on disk.") == QtWidgets.QMessageBox.Yes:

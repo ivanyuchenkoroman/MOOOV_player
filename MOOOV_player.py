@@ -4356,8 +4356,8 @@ class Player(QtWidgets.QMainWindow):
         self.pl_fold = Fold("Playlist", vertical=True, left=True)
         self.pl_fold.toggled.connect(self._toggle_playlist)
         self.playlist.open_requested.connect(self.open_from_playlist)
-        self.playlist.timeline_requested.connect(self.open_paths)
-        self.playlist.add_to_timeline.connect(lambda p: self.add_paths([p]))
+        self.playlist.timeline_requested.connect(lambda ps: self.open_paths(ps, from_playlist=True))
+        self.playlist.add_to_timeline.connect(lambda p: self.add_paths([p], from_playlist=True))
         self.playlist.add_files_requested.connect(self.playlist_add_dialog)
         self.playlist.add_current_requested.connect(self.playlist_add_current)
 
@@ -4521,7 +4521,7 @@ class Player(QtWidgets.QMainWindow):
             return
         if self.src and not isinstance(self.src, CompositeSource) and self.playlist.is_current(path):
             return  # уже играет
-        self.open_paths([path])
+        self.open_paths([path], from_playlist=True)
 
     def playlist_add_dialog(self):
         exts = " ".join("*" + e for e in sorted(IMG_EXT | VID_EXT))
@@ -4575,22 +4575,29 @@ class Player(QtWidgets.QMainWindow):
             return list(self.src.clips)
         return [self.src] if self.src else []
 
-    def open_paths(self, paths):
-        """Открыть заново: один файл — как обычно, несколько — сразу монтаж."""
+    def open_paths(self, paths, from_playlist=False):
+        """Открыть заново: один файл — как обычно, несколько — сразу монтаж.
+        Открытое мимо плейлиста попадает в его список «Opened» (до перезапуска, если не сохранить)."""
         srcs = self._load(paths)
         if srcs:
             self.set_source(srcs[0] if len(srcs) == 1 else CompositeSource(srcs))
+            if not from_playlist:
+                self.playlist.note_opened([src_path(c) for c in srcs])
+                self._sync_playlist()
 
-    def add_paths(self, paths):
+    def add_paths(self, paths, from_playlist=False):
         """Добавить клипы в конец таймлайна."""
         if not self.src:
-            return self.open_paths(paths)
+            return self.open_paths(paths, from_playlist)
         have = {c.sidecar for c in self.clips()}
         new = [s for s in self._load(paths) if s.sidecar not in have]
         if not new:
             self.statusBar().showMessage("Already on the timeline", 2500)
             return
         self._rebuild(self.clips() + new)
+        if not from_playlist:
+            self.playlist.note_opened([src_path(c) for c in new])
+            self._sync_playlist()
 
     def move_clip(self, k, to):
         """Переставить клип k на место to (to — позиция-«щель» 0..len)."""
