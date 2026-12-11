@@ -18,6 +18,7 @@ from collections import deque
 
 import cv2
 import numpy as np
+import qc_checks
 from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 
@@ -756,6 +757,23 @@ CHANNELS = {"RGB": None, "R": 0, "G": 1, "B": 2, "A": 3, "Luma": "L"}
 def to_qimage(a, params, linear, alpha=False):
     """numpy RGB(A) -> QImage для показа (exposure, канал, sRGB, half-res).
     alpha=True (слои): у RGBA-кадров альфа сохраняется — слой ложится поверх только своими пикселями."""
+    out, gray, a = to_u8(a, params, linear, keep=True)
+    c = a.shape[2]
+    fmt = QtGui.QImage.Format_Grayscale8 if gray else QtGui.QImage.Format_RGB888
+    if alpha and not gray and c == 4:  # альфа — без экспозиции и sRGB
+        al = a[:, :, 3]
+        if al.dtype != np.uint8:
+            al = (np.clip(al.astype(np.float32) * (1 / 65535.0 if al.dtype == np.uint16 else 1.0), 0, 1) * 255 + 0.5
+                  ).astype(np.uint8)
+        out = np.dstack([out, al])
+        fmt = QtGui.QImage.Format_RGBA8888
+    out = np.ascontiguousarray(out)
+    h, w = out.shape[:2]
+    return QtGui.QImage(out.data, w, h, out.strides[0], fmt).copy()
+
+
+def to_u8(a, params, linear, keep=False):
+    """numpy -> uint8 для экрана: (картинка, серая ли). keep=True — ещё и кадр после ½ res (для альфы)."""
     exposure, channel, view, half = params[:4]
     if a.ndim == 2:
         a = a[:, :, None]
@@ -806,17 +824,7 @@ def to_qimage(a, params, linear, alpha=False):
             out = srgb_lut()[(f * 4095).astype(np.uint16)]
         else:
             out = (f * 255 + 0.5).astype(np.uint8)
-    fmt = QtGui.QImage.Format_Grayscale8 if gray else QtGui.QImage.Format_RGB888
-    if alpha and sel is None and c == 4:  # альфа — без экспозиции и sRGB
-        al = a[:, :, 3]
-        if al.dtype != np.uint8:
-            al = (np.clip(al.astype(np.float32) * (1 / 65535.0 if al.dtype == np.uint16 else 1.0), 0, 1) * 255 + 0.5
-                  ).astype(np.uint8)
-        out = np.dstack([out, al])
-        fmt = QtGui.QImage.Format_RGBA8888
-    out = np.ascontiguousarray(out)
-    h, w = out.shape[:2]
-    return QtGui.QImage(out.data, w, h, out.strides[0], fmt).copy()
+    return (out, gray, a) if keep else (out, gray)
 
 
 # --------------------------------------------------------------------------- loader / cache
@@ -1000,7 +1008,8 @@ class Loader:
                 lin = self.src.is_linear(f) if hasattr(self.src, "is_linear") else self.src.linear
                 layer = params[4] if len(params) > 4 else None
                 a = self.src.read(f, layer, data) if data else (self.src.read(f, layer) if layer else self.src.read(f))
-                img = to_qimage(a, params, lin, self.alpha)
+                qc = params[5] if len(params) > 5 else None
+                img = qc_checks.render(a, qc, params, lin, to_u8) if qc else to_qimage(a, params, lin, self.alpha)
             except Exception as e:  # битый / отсутствующий кадр
                 img = e
             with self.cond:
@@ -1607,6 +1616,7 @@ class Viewer(QOpenGLWidget):
         self.overlay = []  # [(note, opacity, num)]
         self.matte = None  # соотношение сторон каше или None
         self.matte_alpha = 1.0
+        self.qc_text, self.qc_warn = "", False  # плашка QC внизу слева
         self.live = None
         self._pen_p = None  # нажим пера (Wacom и др.), пока перо касается; None — мышь
         self._wt_p = None  # то же через Wintab, если Qt нажима не даёт
@@ -1742,7 +1752,7 @@ class Viewer(QOpenGLWidget):
                                            QtCore.QPointF(3 * sgn, 4.5)]))
         p.restore()
         p.restore()
-        # подписи A / B по верхним углам кадра
+        # имена клипов по верхним углам кадра (без букв A / B)
         f = QtGui.QFont(self.font())
         f.setPixelSize(11)
         f.setBold(True)
@@ -1752,7 +1762,9 @@ class Viewer(QOpenGLWidget):
         names = (self.base_name, top.name if top else "")
         tags = ("A", top.tag if top else "B")
         for k, (tag, name) in enumerate(zip(tags, names)):
-            txt = f"{tag}  {fm.elidedText(name, QtCore.Qt.ElideMiddle, min(260, t.width() * 0.35))}"
+            txt = fm.elidedText(name, QtCore.Qt.ElideMiddle, min(260, t.width() * 0.35))
+            if not txt:
+                continue
             w = fm.horizontalAdvance(txt) + 20
             x = max(t.left(), 0) + 10 if k == 0 else min(t.right(), self.width()) - 10 - w
             r = QtCore.QRectF(x, max(t.top(), 0) + 10, w, 22)
@@ -1942,6 +1954,7 @@ class Viewer(QOpenGLWidget):
             self.error = None
         if img is not None:
             self.img = img
+            self.qc_text, self.qc_warn = img.text("qc"), bool(img.text("qc_warn"))  # плашка проверки QC
         self.update()
 
     def _scale(self):
@@ -2011,6 +2024,8 @@ class Viewer(QOpenGLWidget):
                        f"Drop a video, a sequence frame or a folder here\n{MOD}O to open")
             self._paint_credits(p)
         p.setClipping(False)
+        if self.qc_text and self.img is not None:
+            self._paint_qc(p)
         if self.img is not None and self.split_layer() is not None:
             self._paint_wipe(p, self._target())
         if self.info and self.img is not None:
@@ -2100,6 +2115,25 @@ class Viewer(QOpenGLWidget):
         p.setPen(QtGui.QColor(ui.TEXT))
         p.drawText(QtCore.QRectF(x + pad, y + pad + fmh.height() + 4, w - 2 * pad, br.height() + 2),
                    QtCore.Qt.TextWordWrap, body)
+
+    def _paint_qc(self, p):
+        """Плашка режима QC внизу слева: что проверяем и что нашлось (красная точка — есть проблемы)."""
+        fm = QtGui.QFontMetrics(self.font())
+        pad, dot = 8, 7
+        w = fm.horizontalAdvance(self.qc_text) + 2 * pad + dot + 6
+        h = fm.height() + 2 * pad - 4
+        r = QtCore.QRectF(12, self.height() - h - 12, w, h)
+        p.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        bg = QtGui.QColor(ui.BG)
+        bg.setAlpha(190)
+        p.setPen(QtGui.QPen(QtGui.QColor(255, 255, 255, 18), 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, ui.RADIUS_CARD, ui.RADIUS_CARD)
+        p.setPen(QtCore.Qt.NoPen)
+        p.setBrush(QtGui.QColor(ui.ERROR if self.qc_warn else "#5ac46a"))
+        p.drawEllipse(QtCore.QPointF(r.x() + pad + dot / 2, r.center().y()), dot / 2, dot / 2)
+        p.setPen(QtGui.QColor(ui.TEXT))
+        p.drawText(r.adjusted(pad + dot + 6, 0, -pad, 0), QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter, self.qc_text)
 
     def _paint_info(self, p):
         """Полупрозрачная плашка в левом верхнем углу: подписи слева, значения справа."""
@@ -2696,7 +2730,7 @@ class Timeline(QtWidgets.QWidget):
         text = name + (f"  ·  {off:+d} fr" if off else "") + (f"  ·  {ev:+.1f} EV" if ev else "")
         lefts = [v.left() for key, v in P.items() if key != "grip" and v.left() > r.center().x() - 11]
         right = P["grip"].left() - 4 if "grip" in P else min(lefts) - 4
-        self._bar(p, r, text, vis and k < len(self.layers), fm, tag, off=not vis, text_right=right)  # A — серая
+        self._bar(p, r, text, vis and k < len(self.layers), fm, None, off=not vis, text_right=right)  # основной — серый, без букв
         hot = None if ghost else self.hover_layer
         C = QtGui.QColor
         col = C(ui.MUTED if not vis else ui.TEXT)
@@ -3034,7 +3068,7 @@ class Timeline(QtWidgets.QWidget):
                 p.setBrush(QtCore.Qt.NoBrush)
                 p.drawRoundedRect(r, 8, 8)  # пустое место, откуда тащим
                 continue
-            self._bar(p, r, f"{k + 1}  {name}", cur, fm, "A" if self.layers and k == 0 else None)
+            self._bar(p, r, f"{k + 1}  {name}", cur, fm, None)
         if dragging:
             k = self.drag_clip
             r = self._clip_rect(k).translated(self.drag_x - self.drag_x0, -1)
@@ -3360,7 +3394,7 @@ class Timeline(QtWidgets.QWidget):
                            else QtCore.Qt.SizeHorCursor if what in ("op", "trim_l", "trim_r")
                            else QtCore.Qt.OpenHandCursor if what else QtCore.Qt.ArrowCursor)
             n, name, tag, vis, mode, op, split, off, ev, chan = self._row(k)[:10]
-            info = f"{tag}  {name}  ·  {n} frames{'' if vis else '  ·  hidden'}" + (f"  ·  shifted {off:+d} fr" if off else "")
+            info = f"{name}  ·  {n} frames{'' if vis else '  ·  hidden'}" + (f"  ·  shifted {off:+d} fr" if off else "")
             if k >= len(self.layers):
                 info += "  ·  base clip — drag it up into the stack to make another clip the base"
             self.setToolTip({"grip": f"{info}\nLayer settings — or drag to reorder",
@@ -4312,9 +4346,16 @@ class Player(QtWidgets.QMainWindow):
             self.btn_mute.setEnabled(False)
             self.vol.setEnabled(False)
             self.btn_mute.setToolTip("Sound is not available in this build")
+        self.qc_mode = None  # проверка EXR (overbrights, NaN, …) — при запуске всегда выключена
+        self.qc_last = self.settings.value("qc_last", "sheet")
+        self.qc_last = self.qc_last if self.qc_last in qc_checks.NAMES else "sheet"
+        self.qc_thr = float(self.settings.value("qc_thr", 1.0))
+        self.btn_qc = ui.icon_button("qc", "Technical check of the image (QC)\n"
+                                     "Q — on / off · Shift+Q — next check · click — menu", checkable=True)
+        self.btn_qc.clicked.connect(self.qc_menu)
         self.btn_fit = ui.icon_button("zoom", "Fit to window — reset zoom and position (F)")
         self.btn_fit.clicked.connect(self.viewer.fit_view)
-        ui.small(self.btn_info, self.btn_fit)
+        ui.small(self.btn_info, self.btn_fit, self.btn_qc)
         self.btn_info.setChecked(self.settings.value("show_info", "false") == "true")
         self.btn_info.toggled.connect(self.toggle_info)
         self.fps.valueChanged.connect(lambda *_: (self.update_info(), self.viewer.update(), self.speed_changed()))
@@ -4333,7 +4374,7 @@ class Player(QtWidgets.QMainWindow):
                                    hgroup(self.exposure, self.aov, self.channel, self.view, self.chk_half, spacing=6, h=hs)],
                              right=[hgroup(self.btn_mute, self.vol, spacing=4, h=hs),
                                     hgroup(self.matte, self.matte_op, spacing=4, h=hs),
-                                    hgroup(self.btn_fit, self.btn_info, spacing=4, h=hs),
+                                    hgroup(self.btn_fit, self.btn_info, self.btn_qc, spacing=4, h=hs),
                                     self.lbl_info],
                              optional=self.lbl_info)
 
@@ -4412,7 +4453,7 @@ class Player(QtWidgets.QMainWindow):
         m.addAction("Comments Panel", QtGui.QKeySequence("Ctrl+P"), lambda: self.notes_fold.set_open(not self.notes_fold.open))
         m.addAction("Playlist Panel", QtGui.QKeySequence("Ctrl+L"), lambda: self.pl_fold.set_open(not self.pl_fold.open))
         m.addSeparator()
-        self.act_cmp_swap = m.addAction("Swap A and Top Layer", QtGui.QKeySequence("Ctrl+Shift+S"),
+        self.act_cmp_swap = m.addAction("Swap Base Clip and Top Layer", QtGui.QKeySequence("Ctrl+Shift+S"),
                                         lambda: self.layers and self.layer_action(self.layers[-1], "swap"))
         m.addAction("Reset Split", QtGui.QKeySequence("Ctrl+Shift+R"), self.viewer.reset_wipe)
         self.act_cmp_clear = m.addAction("Remove All Layers", QtGui.QKeySequence("Ctrl+Shift+X"), self.clear_layers)
@@ -4483,6 +4524,7 @@ class Player(QtWidgets.QMainWindow):
             QtCore.Qt.Key_Escape: lambda: self.set_tool(None),
             QtCore.Qt.Key_Tab: lambda: self.notes_fold.set_open(not self.notes_fold.open),
             QtCore.Qt.Key_P: lambda: self.pl_fold.set_open(not self.pl_fold.open),
+            QtCore.Qt.Key_Q: lambda: self.set_qc(None if self.qc_mode else self.qc_last),
         }
 
     # ---- open
@@ -4825,7 +4867,8 @@ class Player(QtWidgets.QMainWindow):
         if L is not None and L is not self.base_look:  # у слоя стопки — свой канал / AOV, у A — из списка внизу
             aov = L.aov
             ch = "RGB" if aov else L.channel
-        return (e + (L.ev if L is not None else 0.0), ch, view, half, aov)
+        qc = (self.qc_mode, self.qc_thr) if self.qc_mode and (L is None or L is self.base_look) else None
+        return (e + (L.ev if L is not None else 0.0), ch, view, half, aov, qc)
 
     def _set_base_chan(self, channel="RGB", layer=None):
         """Канал или слой EXR основного клипа A — в списке внизу (после смены A на другой клип или с полоски)."""
@@ -4855,6 +4898,61 @@ class Player(QtWidgets.QMainWindow):
         if hasattr(self, "bar"):
             self.bar.invalidate()
         self.params_changed()
+
+    # ---- QC: техническая проверка картинки
+    def set_qc(self, mode):
+        self.qc_mode = mode
+        if mode:
+            self.qc_last = mode
+            self.settings.setValue("qc_last", mode)
+        self.btn_qc.setChecked(bool(mode))
+        self.btn_qc.setIcon(ui.icon("qc", ui.ERROR if mode else ui.TEXT))
+        if not mode:
+            self.viewer.qc_text, self.viewer.qc_warn = "", False
+        self.params_changed()
+        self.viewer.update()
+
+    def cycle_qc(self):
+        keys = [k for k, _ in qc_checks.MODES]
+        cur = self.qc_mode or self.qc_last
+        self.set_qc(keys[(keys.index(cur) + 1) % len(keys)] if self.qc_mode else cur)
+
+    def qc_menu(self):
+        self.btn_qc.setChecked(bool(self.qc_mode))  # состояние кнопки — только от режима
+        m = QtWidgets.QMenu(self)
+        grp = QtGui.QActionGroup(m)
+        off = m.addAction("Off")
+        off.setCheckable(True)
+        off.setChecked(not self.qc_mode)
+        off.triggered.connect(lambda: self.set_qc(None))
+        grp.addAction(off)
+        m.addSeparator()
+        for key, name in qc_checks.MODES:
+            if key == "sheet":
+                m.addSeparator()
+            a = m.addAction(name)
+            a.setCheckable(True)
+            a.setChecked(self.qc_mode == key)
+            a.triggered.connect(lambda _=False, k=key: self.set_qc(k))
+            grp.addAction(a)
+        m.addSeparator()
+        sub = m.addMenu("Overbright threshold")
+        g2 = QtGui.QActionGroup(sub)
+        for t in qc_checks.THRESHOLDS:
+            a = sub.addAction(f"{t:g}")
+            a.setCheckable(True)
+            a.setChecked(abs(self.qc_thr - t) < 1e-6)
+            a.triggered.connect(lambda _=False, t=t: self.set_qc_thr(t))
+            g2.addAction(a)
+        hint = m.addAction("Difference with plate: add the plate as a layer, mode Difference")
+        hint.setEnabled(False)
+        m.exec(self.btn_qc.mapToGlobal(QtCore.QPoint(0, -m.sizeHint().height() - 4)))
+
+    def set_qc_thr(self, t):
+        self.qc_thr = t
+        self.settings.setValue("qc_thr", t)
+        if self.qc_mode:
+            self.params_changed()
 
     def matte_changed(self, *_):
         self.viewer.matte = MATTES.get(self.matte.currentText())
@@ -5221,7 +5319,7 @@ class Player(QtWidgets.QMainWindow):
             return
         k = -1 if base else self.layers.index(L)
         m = QtWidgets.QMenu(self)
-        title = m.addAction(f"{L.tag}   {self.src.file_label if base else L.name}")
+        title = m.addAction(self.src.file_label if base else L.name)
         title.setEnabled(False)
         m.addSeparator()
         a = m.addAction("Visible")
@@ -5256,7 +5354,7 @@ class Player(QtWidgets.QMainWindow):
             m.addSeparator()
             m.addAction("Move up — the layer above becomes A", lambda: self.layer_action(L, "up"))
             m.addSeparator()
-            m.addAction("Remove A — the layer above takes its place", lambda: self.layer_action(L, "remove"))
+            m.addAction("Remove — the layer above takes its place", lambda: self.layer_action(L, "remove"))
             popup_above(m, pos)
             return
         a = m.addAction("Split — show it on one side of a wipe")
@@ -5265,8 +5363,8 @@ class Player(QtWidgets.QMainWindow):
         a.toggled.connect(lambda on: self.set_layer(L, split=on))
         m.addSeparator()
         m.addAction("Move up", lambda: self.layer_action(L, "up")).setEnabled(k < len(self.layers) - 1)
-        m.addAction("Move down — below A makes it the base" if k == 0 else "Move down", lambda: self.layer_action(L, "down"))
-        m.addAction(f"Swap {L.tag} and A", lambda: self.layer_action(L, "swap"))
+        m.addAction("Move down — below the base clip makes it the base" if k == 0 else "Move down", lambda: self.layer_action(L, "down"))
+        m.addAction("Swap with the base clip", lambda: self.layer_action(L, "swap"))
         m.addAction("Reset split", self.viewer.reset_wipe).setEnabled(L.split)
         m.addAction(f"Reset trim  ({L.trim_in} / {L.trim_out} fr)" if L.trim_in or L.trim_out else "Reset trim",
                     lambda: self.set_layer(L, trim_in=0, trim_out=0, offset=L.offset - L.trim_in)
@@ -5353,7 +5451,7 @@ class Player(QtWidgets.QMainWindow):
         if not base and L not in self.layers:
             return
         m = QtWidgets.QMenu(self)
-        m.addAction(f"{L.tag}   {self.src.file_label if base else L.name}").setEnabled(False)
+        m.addAction(self.src.file_label if base else L.name).setEnabled(False)
         m.addSeparator()
         self._look_rows(m, L)
         modes = m.addMenu(f"Blend mode:  {L.mode}")
@@ -5399,7 +5497,6 @@ class Player(QtWidgets.QMainWindow):
             if L.trim_in or L.trim_out:
                 rows.append(("Trim", f"{L.trim_in} fr from the start   ·   {L.trim_out} fr from the end   ·   "
                                      f"{L.length} of {clip.n} frames"))
-        rows.insert(0, ("Layer", L.tag))
         k = len(self.layers) if base else len(self.layers) - 1 - self.layers.index(L)  # полоска на таймлайне
         if not hasattr(self, "_info_pop"):
             self._info_pop = InfoPopup(self)
@@ -6525,6 +6622,9 @@ class Player(QtWidgets.QMainWindow):
             return
         if e.key() == QtCore.Qt.Key_M and e.modifiers() & QtCore.Qt.ShiftModifier:
             self.btn_mute.toggle()
+            return
+        if e.key() == QtCore.Qt.Key_Q and e.modifiers() & QtCore.Qt.ShiftModifier:
+            self.cycle_qc()
             return
         if e.key() == QtCore.Qt.Key_X and e.modifiers() & QtCore.Qt.AltModifier:
             self.set_io(None, None)

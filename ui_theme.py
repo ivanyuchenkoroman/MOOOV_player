@@ -575,6 +575,13 @@ def _draw(p, name):
                 p.drawArc(QtCore.QRectF(8.5, 6, 6, 6), -50 * 16, 100 * 16)
                 if name == "volume":
                     p.drawArc(QtCore.QRectF(7, 3.5, 10, 11), -55 * 16, 110 * 16)
+        elif name == "qc":  # «кирпич»: залитый круг с белой полосой (полоса вырезана)
+            p.setPen(QtCore.Qt.NoPen)
+            p.setBrush(pen.color())
+            p.drawEllipse(QtCore.QRectF(2.5, 2.5, 13, 13))
+            p.setCompositionMode(QtGui.QPainter.CompositionMode_Clear)
+            p.drawRoundedRect(QtCore.QRectF(5, 7.8, 8, 2.4), 0.6, 0.6)
+            p.setCompositionMode(QtGui.QPainter.CompositionMode_SourceOver)
         elif name == "list":  # плейлист: строки с точками
             for y in (5, 9, 13):
                 p.drawLine(P(7, y), P(15, y))
