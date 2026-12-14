@@ -1,3 +1,23 @@
+# MOOOV_player 1.2.0
+
+## New in 1.2.0: QC, a technical check of EXR without Nuke
+- The "no entry" button in the bottom bar (next to zoom and info) opens the QC menu. Q turns the last check on and off, Shift+Q goes through the checks. The button turns red while a check is on; a badge at the bottom left shows the numbers, with a red dot when something is wrong.
+- Checks, in the studio's order: Overbrights (above the threshold, 50 by default; 1 / 10 / 100 in the menu), Negatives, Grain (grain boosted per channel, with σ for R, G and B), NaN / Inf (checkers), Alpha (present or not, solid, semi-transparent, out of range), Clamps (R = G = B), Hi-pass (boiling areas and forgotten masks), Blacks +4 EV. Problem pixels are shown in green over a dimmed picture.
+- "All checks": a 3×3 sheet with every check on one frame.
+- "EXR layers": a contact sheet of all layers in the file, to catch masks left in the hires.
+- "Difference with plate": load a plate (or pick a layer you already have) and it goes on top in Difference mode. In Grain mode the plate sits next to the render in a split, so the grain can be compared.
+- Checks play with the cache and work at ½ resolution too.
+- Layers no longer show A / B letters; menus say "base clip" and "top layer".
+
+## Also new since 1.1.1
+- Comments: importance 0–5 on a meter of five marks (grey to red), sort by importance, delete all; importance goes into the PDF.
+- Comments: trash button, drop or paste an image into the comment, older comments on a frame fade and then hide.
+- Stickers: drag straight from the grid onto the frame, rotate stickers and images from the corners, seven new cow stickers.
+- Timeline: snapping options (layer edges, clip joins, ends, playhead, In/Out; Alt skips) with guides, trim handles on hover, clip sound with volume and mute; zoom with the wheel and pan with the middle button; a fold above the timeline makes the lanes bigger. The edit strip shows only when there are layers or several clips.
+- Playlist: files opened outside a playlist go to an "Opened — not saved" list; Save as Playlist keeps it.
+- PDF export: the date is in the default file name.
+- Space plays reliably after typing a comment or picking a drawing tool.
+
 # MOOOV_player 1.1.1
 
 ## New in 1.1.1
