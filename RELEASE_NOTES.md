@@ -2,7 +2,7 @@
 
 ## New in 1.2.0: QC, a technical check of EXR without Nuke
 - The "no entry" button in the bottom bar (next to zoom and info) opens the QC menu. Q turns the last check on and off, Shift+Q goes through the checks. The button turns red while a check is on; a badge at the bottom left shows the numbers, with a red dot when something is wrong.
-- Checks, in the studio's order: Overbrights (above the threshold, 50 by default; 1 / 10 / 100 in the menu), Negatives, Grain (the studio's Nuke grain node: image + high-pass × 700 with black clamp and saturation 2.25; R / G / B shows one channel), NaN / Inf (checkers), Alpha (present or not, solid, semi-transparent, out of range), Clamps (R = G = B), Hi-pass (boiling areas and forgotten masks), Blacks +4 EV. Problem pixels are shown in green over a dimmed picture.
+- Checks, in the studio's order: Overbrights (above the threshold, 50 by default; 1 / 10 / 100 in the menu), Negatives, Grain (the studio's Nuke grain node: image + high-pass × 700 with black clamp and saturation 2.25; R / G / B shows one channel), NaN / Inf (checkers), Alpha (the studio's Nuke alpha node: alpha in green on black, no clamp; stats for solid, semi-transparent, out of range, NaN), Clamps (R = G = B), Hi-pass (boiling areas and forgotten masks), Blacks +4 EV. Problem pixels are shown in green over a dimmed picture.
 - "All checks": a 3×3 sheet with every check on one frame.
 - "EXR layers": a contact sheet of all layers in the file, to catch masks left in the hires.
 - "Difference with plate": load a plate (or pick a layer you already have) and it goes on top in Difference mode. In Grain mode the plate sits next to the render in a split, so the grain can be compared.

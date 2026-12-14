@@ -25,7 +25,8 @@ HELP = {  # критерии студийного QC — подсказки в �
              "Denoised or flat areas stand out; R / G / B in the channel list shows one channel.\n"
              "With a plate loaded (Difference with plate) — split against the plate's grain",
     "nan": "Infinite and NaN values: green checkers",
-    "alpha": "The alpha written in the EXR: unwanted baked masks, or a missing alpha the comp needs",
+    "alpha": "Studio alpha node: the EXR alpha in green on black (no clamp). Unwanted baked masks,\n"
+             "or a missing alpha the comp needs (all black). NaN in alpha shows white",
     "clamp": "Clamped pixels — R, G and B exactly equal — are green",
     "hipass": "Blurred image subtracted from the original: boiling areas of the render and forgotten masks",
     "blacks": "Exposure +4: crushed blacks, black level of the plate and CG",
@@ -187,14 +188,14 @@ def chk_alpha(fr, thr):
     al = fr.alpha_raw
     fin = np.isfinite(al)
     a = al if fin.all() else np.where(fin, al, 0.0).astype(np.float32)
-    g = cv2.convertScaleAbs(cv2.min(cv2.max(a, 0.0), 1.0), alpha=255)
-    out = cv2.cvtColor(g, cv2.COLOR_GRAY2RGB)
+    # Студийный Alpha-нод из Nuke: Shuffle alpha → rgba, Grade gain (0, 1, 0) — альфа зелёным на чёрном,
+    # без клампа (больше 1 — ярче), через тот же вид и экспозицию, что у кадра.
+    z = np.zeros_like(a)
+    out, _ = fr.to_u8(cv2.merge([z, a, z]), (fr.params[0], "RGB", fr.params[2], False), fr.linear)
     bad = fin & ((a < -1e-4) | (a > 1 + 1e-4))
     nb, nn = cv2.countNonZero(bad.view(np.uint8)), int(fin.size - cv2.countNonZero(fin.view(np.uint8)))
-    if nb:
-        out[fr.dot(bad)] = GREEN
-    if nn:
-        out[fr.dot(~fin)] = GREEN
+    if nn:  # NaN в альфе — белым, чтобы не терялся на зелёном
+        out[fr.dot(~fin)] = (255, 255, 255)
     solid = cv2.countNonZero((a > 0.998).view(np.uint8))
     semi = cv2.countNonZero(((a > 0.002) & (a < 0.998)).view(np.uint8))
     txt = "alpha present" + ("" if solid == a.size else f"  ·  not solid: {_pct(a.size - solid, a.size)}")
