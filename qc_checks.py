@@ -21,7 +21,8 @@ NAMES = dict(MODES)
 HELP = {  # критерии студийного QC — подсказки в меню
     "over": "Extremely high values: pixels above the threshold (50 by default) are green",
     "neg": "Negative values: pixels below 0 in any channel are green",
-    "grain": "Grain boosted per channel (R / G / B in the channel list): denoised, flat areas stand out.\n"
+    "grain": "Studio grain node: image + (image − blur 1) × 700, black clamp, saturation 2.25.\n"
+             "Denoised or flat areas stand out; R / G / B in the channel list shows one channel.\n"
              "With a plate loaded (Difference with plate) — split against the plate's grain",
     "nan": "Infinite and NaN values: green checkers",
     "alpha": "The alpha written in the EXR: unwanted baked masks, or a missing alpha the comp needs",
@@ -206,17 +207,35 @@ def chk_alpha(fr, thr):
     return out, txt, bool(nb or nn)
 
 
+# Студийный Grain-нод из Nuke:
+#   Blur3 (gaussian, size 1) → Merge37 from: hires − blur  (высокие частоты = зерно)
+#   Grade20 gain 140, black clamp → Grade1 multiply 5      (×700, отрицательное отсекается)
+#   Saturation3 2.25, Rec 709                              (цвет зерна по каналам)
+#   Merge38 plus: hires + усиленное зерно                 (поверх исходника, через тот же вид)
+GRAIN_SIGMA = 1.0 / 2.3548  # Blur size 1 в Nuke — ширина гаусса на полувысоте (FWHM) = 1 px
+GRAIN_GAIN = 140.0 * 5.0
+GRAIN_SAT = 2.25
+_REC709 = np.array([[0.2126, 0.7152, 0.0722]], np.float32)
+
+
+def grain_boost(rgb):
+    """Усиленное зерно как в Nuke-ноде (без исходника): float RGB → float RGB."""
+    hp = cv2.subtract(rgb, cv2.GaussianBlur(rgb, (0, 0), GRAIN_SIGMA))
+    g = cv2.max(hp * GRAIN_GAIN, 0.0)  # black clamp
+    lum = cv2.cvtColor(cv2.transform(g, _REC709), cv2.COLOR_GRAY2RGB)
+    return cv2.addWeighted(g, GRAIN_SAT, lum, 1.0 - GRAIN_SAT, 0.0), hp
+
+
 def chk_grain(fr, thr):
-    """Кадр минус размытый кадр, усиленно: зерно должно быть ровным по всему кадру."""
-    d = fr.display()
-    bl = cv2.GaussianBlur(d, (0, 0), 1.5)
-    out = cv2.addWeighted(d, 8.0, bl, -8.0, 128.0)
-    sd = [m * 1.2533 for m in cv2.mean(cv2.absdiff(d, bl))[:3]]  # σ шума по среднему модулю, по каналам
+    """Зерно как в студийном ноде Nuke: hires + (hires − blur 1) × 700, black clamp, saturation 2.25."""
+    g, hp = grain_boost(fr.rgb)
+    out, _ = fr.to_u8(cv2.add(fr.rgb, g), (fr.params[0], "RGB", fr.params[2], False), fr.linear)
+    sd = [m * 1.2533 * 1000 for m in cv2.mean(np.abs(hp))[:3]]
     ch = {"R": 0, "G": 1, "B": 2}.get(fr.params[1])
-    if ch is not None:  # разбивка по каналам: R / G / B в списке каналов внизу
+    if ch is not None:  # R / G / B в списке каналов внизу — один канал серым
         out = cv2.cvtColor(np.ascontiguousarray(out[:, :, ch]), cv2.COLOR_GRAY2RGB)
-        return out, f"{fr.params[1]}  ·  σ ≈ {sd[ch]:.2f} (8-bit)", False
-    return out, f"σ ≈ R {sd[0]:.2f}  G {sd[1]:.2f}  B {sd[2]:.2f} (8-bit)", False
+        return out, f"{fr.params[1]}  ·  grain level {sd[ch]:.2f}", False
+    return out, f"grain level R {sd[0]:.2f}  G {sd[1]:.2f}  B {sd[2]:.2f}", False
 
 
 def chk_hipass(fr, thr):
