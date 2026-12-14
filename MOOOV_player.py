@@ -361,6 +361,9 @@ class SequenceSource:
     def read(self, i, layer=None, data=None):
         return read_image(self.items[i][0], layer, data)
 
+    def frame_path(self, i):
+        return self.items[i][0]
+
     def remote_path(self, i):
         """Путь кадра, если он по сети (его надо сначала докачать), иначе None."""
         return self.items[i][0] if self.remote else None
@@ -566,6 +569,11 @@ class CompositeSource:
         k, j = self.locate(i)
         c = self.clips[k]
         return c.remote_path(j) if hasattr(c, "remote_path") else None
+
+    def frame_path(self, i):
+        k, j = self.locate(i)
+        c = self.clips[k]
+        return c.frame_path(j) if hasattr(c, "frame_path") else None
 
     def color_space(self, i):
         c = self.clips[self.locate(i)[0]]
@@ -985,6 +993,20 @@ class Loader:
             self._evict_raw()
         return data
 
+    def _all_layers(self, f, a, data):
+        """[(имя слоя, кадр)] для листа слоёв EXR; не EXR или один слой — только сам кадр."""
+        fp = getattr(self.src, "frame_path", lambda _: None)(f)
+        names = exr_layers(fp) if fp else []
+        if len(names) < 2:
+            return [(BASE_LAYER, a)]
+        out = []
+        for nm in names:
+            try:
+                out.append((nm, self.src.read(f, nm, data) if data else self.src.read(f, nm)))
+            except Exception:  # битый слой — пропускаем, остальные покажем
+                pass
+        return out or [(BASE_LAYER, a)]
+
     def _work(self):
         while True:
             with self.cond:
@@ -1009,7 +1031,13 @@ class Loader:
                 layer = params[4] if len(params) > 4 else None
                 a = self.src.read(f, layer, data) if data else (self.src.read(f, layer) if layer else self.src.read(f))
                 qc = params[5] if len(params) > 5 else None
-                img = qc_checks.render(a, qc, params, lin, to_u8) if qc else to_qimage(a, params, lin, self.alpha)
+                if qc and qc[0] == "layers":  # LayerContactSheet: все слои EXR этого кадра
+                    img = qc_checks.layers_sheet(self._all_layers(f, a, data), a.shape[1], a.shape[0], params, lin,
+                                                 to_u8)
+                elif qc:
+                    img = qc_checks.render(a, qc, params, lin, to_u8)
+                else:
+                    img = to_qimage(a, params, lin, self.alpha)
             except Exception as e:  # битый / отсутствующий кадр
                 img = e
             with self.cond:
@@ -4349,7 +4377,8 @@ class Player(QtWidgets.QMainWindow):
         self.qc_mode = None  # проверка EXR (overbrights, NaN, …) — при запуске всегда выключена
         self.qc_last = self.settings.value("qc_last", "sheet")
         self.qc_last = self.qc_last if self.qc_last in qc_checks.NAMES else "sheet"
-        self.qc_thr = float(self.settings.value("qc_thr", 1.0))
+        self.qc_thr = float(self.settings.value("qc_over", qc_checks.DEFAULT_THR))  # студийный порог — 50
+        self._grain_plate = None  # плейт, показанный шторкой рядом в режиме Grain
         self.btn_qc = ui.icon_button("qc", "Technical check of the image (QC)\n"
                                      "Q — on / off · Shift+Q — next check · click — menu", checkable=True)
         self.btn_qc.clicked.connect(self.qc_menu)
@@ -4868,6 +4897,8 @@ class Player(QtWidgets.QMainWindow):
             aov = L.aov
             ch = "RGB" if aov else L.channel
         qc = (self.qc_mode, self.qc_thr) if self.qc_mode and (L is None or L is self.base_look) else None
+        if L is not None and L is self._grain_plate and self.qc_mode == "grain":  # грейн плейта — для сравнения
+            qc = ("grain", self.qc_thr)
         return (e + (L.ev if L is not None else 0.0), ch, view, half, aov, qc)
 
     def _set_base_chan(self, channel="RGB", layer=None):
@@ -4907,6 +4938,16 @@ class Player(QtWidgets.QMainWindow):
             self.settings.setValue("qc_last", mode)
         self.btn_qc.setChecked(bool(mode))
         self.btn_qc.setIcon(ui.icon("qc", ui.ERROR if mode else ui.TEXT))
+        gp = self._grain_plate
+        if mode == "grain" and gp is None:  # Grain: грейн плейта шторкой рядом с грейном компа
+            gp = self._plate_layer()
+            if gp is not None:
+                self._grain_plate = gp
+                self.set_layer(gp, mode="Normal", split=True)
+        elif mode != "grain" and gp is not None:
+            self._grain_plate = None
+            if gp in self.layers:
+                self.set_layer(gp, mode="Difference", split=False)
         if not mode:
             self.viewer.qc_text, self.viewer.qc_warn = "", False
         self.params_changed()
@@ -4920,6 +4961,7 @@ class Player(QtWidgets.QMainWindow):
     def qc_menu(self):
         self.btn_qc.setChecked(bool(self.qc_mode))  # состояние кнопки — только от режима
         m = QtWidgets.QMenu(self)
+        m.setToolTipsVisible(True)
         grp = QtGui.QActionGroup(m)
         off = m.addAction("Off")
         off.setCheckable(True)
@@ -4931,6 +4973,7 @@ class Player(QtWidgets.QMainWindow):
             if key == "sheet":
                 m.addSeparator()
             a = m.addAction(name)
+            a.setToolTip(qc_checks.HELP.get(key, ""))
             a.setCheckable(True)
             a.setChecked(self.qc_mode == key)
             a.triggered.connect(lambda _=False, k=key: self.set_qc(k))
@@ -4994,7 +5037,7 @@ class Player(QtWidgets.QMainWindow):
 
     def set_qc_thr(self, t):
         self.qc_thr = t
-        self.settings.setValue("qc_thr", t)
+        self.settings.setValue("qc_over", t)
         if self.qc_mode:
             self.params_changed()
 

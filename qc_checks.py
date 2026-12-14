@@ -5,21 +5,36 @@ import numpy as np
 import cv2
 from PySide6 import QtCore, QtGui
 
-MODES = [  # (ключ, название в меню / на плашке)
+MODES = [  # (ключ, название в меню / на плашке) — в порядке студийного списка проверок
     ("over", "Overbrights"),
     ("neg", "Negatives"),
-    ("nan", "NaN / Inf"),
-    ("clamp", "Clamps"),
-    ("alpha", "Alpha"),
     ("grain", "Grain"),
+    ("nan", "NaN / Inf"),
+    ("alpha", "Alpha"),
+    ("clamp", "Clamps"),
     ("hipass", "Hi-Pass"),
     ("blacks", "Black levels"),
+    ("layers", "EXR layers"),
     ("sheet", "All checks"),
 ]
 NAMES = dict(MODES)
-THRESHOLDS = (1.0, 2.0, 5.0, 10.0)  # порог пересвета
+HELP = {  # критерии студийного QC — подсказки в меню
+    "over": "Extremely high values: pixels above the threshold (50 by default) are green",
+    "neg": "Negative values: pixels below 0 in any channel are green",
+    "grain": "Grain boosted per channel (R / G / B in the channel list): denoised, flat areas stand out.\n"
+             "With a plate loaded (Difference with plate) — split against the plate's grain",
+    "nan": "Infinite and NaN values: green checkers",
+    "alpha": "The alpha written in the EXR: unwanted baked masks, or a missing alpha the comp needs",
+    "clamp": "Clamped pixels — R, G and B exactly equal — are green",
+    "hipass": "Blurred image subtracted from the original: boiling areas of the render and forgotten masks",
+    "blacks": "Exposure +4: crushed blacks, black level of the plate and CG",
+    "layers": "All EXR layers side by side (like LayerContactSheet): masks left in the hires",
+    "sheet": "All checks on one 3×3 sheet",
+}
+THRESHOLDS = (1.0, 10.0, 50.0, 100.0)  # порог пересвета
+DEFAULT_THR = 50.0
 
-MAGENTA = np.array([255, 0, 255], np.uint8)
+GREEN = (70, 255, 70)  # подсветка, как в студийных нодах Nuke
 
 
 def _pct(n, total):
@@ -120,8 +135,7 @@ def chk_over(fr, thr):
     out = fr.dim()
     n = cv2.countNonZero(mask.view(np.uint8))
     if n:
-        stops = np.log2(m[mask] / thr) / 3.0  # жёлтый у порога → красный на 3 стопа выше
-        out[mask] = _ramp(stops, (255, 225, 40), (255, 40, 40))
+        out[fr.dot(mask)] = GREEN
     mx = cv2.minMaxLoc(m)[1] if m.size else 0.0
     return out, f"over {thr:g}: {_pct(n, m.size)}  ·  max {mx:.3g}", n > 0
 
@@ -132,8 +146,7 @@ def chk_neg(fr, thr):
     out = fr.dim()
     n = cv2.countNonZero(mask.view(np.uint8))
     if n:
-        out[fr.dot(mask)] = (40, 120, 255)
-        out[mask] = _ramp(-m[mask] * 20, (90, 220, 255), (40, 80, 255))
+        out[fr.dot(mask)] = GREEN
     mn = cv2.minMaxLoc(m)[0] if m.size else 0.0
     return out, f"below 0: {_pct(n, m.size)}  ·  min {mn:.3g}", n > 0
 
@@ -143,23 +156,28 @@ def chk_nan(fr, thr):
     if fr.bad is None:
         return out, "not a float image", False
     n = cv2.countNonZero(fr.bad.view(np.uint8))
-    if n:
-        out[fr.dot(fr.bad)] = MAGENTA
+    if n:  # зелёные шашечки
+        r = max(1, round(max(fr.w, fr.h) / 1400))
+        m = cv2.dilate(fr.bad.view(np.uint8), np.ones((4 * r + 1, 4 * r + 1), np.uint8)) > 0
+        yy, xx = np.nonzero(m)
+        chk = (yy // (r + 1) + xx // (r + 1)) % 2 == 0
+        out[yy[chk], xx[chk]] = GREEN
+        out[yy[~chk], xx[~chk]] = (0, 0, 0)
     return out, (_px(n) if n else "none"), n > 0
 
 
 def chk_clamp(fr, thr):
-    """Срезанные значения: ровно 1.0 в любом канале (сверху) и чистый 0 во всех (снизу — нет даже зерна)."""
-    hi = fr.cmax() >= 1.0 if not fr.is_float else None
-    if hi is None:
-        r, g, b = fr.planes()
-        hi = (r == 1.0) | (g == 1.0) | (b == 1.0)
-    lo = (fr.cmax() == 0.0) & (fr.cmin() == 0.0)
+    """Склампленный пиксель — R, G и B в точности равны (как в студийной ноде: g == b, плюс r == g).
+    В живом кадре с грейном каналы почти никогда не совпадают до бита."""
+    r, g, b = fr.planes()
+    m = (r == g) & (g == b)
+    if fr.bad is not None:
+        m &= ~fr.bad
     out = fr.dim()
-    out[lo] = (40, 90, 255)
-    out[hi] = (255, 150, 30)
-    nh, nl = cv2.countNonZero(hi.view(np.uint8)), cv2.countNonZero(lo.view(np.uint8))
-    return out, f"= 1.0: {_pct(nh, hi.size)}  ·  pure 0: {_pct(nl, lo.size)}", False
+    n = cv2.countNonZero(m.view(np.uint8))
+    if n:
+        out[m] = GREEN
+    return out, f"R = G = B: {_pct(n, m.size)}", n > 0
 
 
 def chk_alpha(fr, thr):
@@ -173,11 +191,14 @@ def chk_alpha(fr, thr):
     bad = fin & ((a < -1e-4) | (a > 1 + 1e-4))
     nb, nn = cv2.countNonZero(bad.view(np.uint8)), int(fin.size - cv2.countNonZero(fin.view(np.uint8)))
     if nb:
-        out[fr.dot(bad)] = (255, 60, 60)
+        out[fr.dot(bad)] = GREEN
     if nn:
-        out[fr.dot(~fin)] = MAGENTA
+        out[fr.dot(~fin)] = GREEN
+    solid = cv2.countNonZero((a > 0.998).view(np.uint8))
     semi = cv2.countNonZero(((a > 0.002) & (a < 0.998)).view(np.uint8))
-    txt = f"semi-transparent {_pct(semi, a.size)}"
+    txt = "alpha present" + ("" if solid == a.size else f"  ·  not solid: {_pct(a.size - solid, a.size)}")
+    if semi:
+        txt += f"  ·  semi {_pct(semi, a.size)}"
     if nb:
         txt += f"  ·  out of 0–1: {_px(nb)}"
     if nn:
@@ -190,8 +211,12 @@ def chk_grain(fr, thr):
     d = fr.display()
     bl = cv2.GaussianBlur(d, (0, 0), 1.5)
     out = cv2.addWeighted(d, 8.0, bl, -8.0, 128.0)
-    sd = sum(cv2.mean(cv2.absdiff(d, bl))[:3]) / 3 * 1.2533  # σ шума по среднему модулю
-    return out, f"grain σ ≈ {sd:.2f} (8-bit)", False
+    sd = [m * 1.2533 for m in cv2.mean(cv2.absdiff(d, bl))[:3]]  # σ шума по среднему модулю, по каналам
+    ch = {"R": 0, "G": 1, "B": 2}.get(fr.params[1])
+    if ch is not None:  # разбивка по каналам: R / G / B в списке каналов внизу
+        out = cv2.cvtColor(np.ascontiguousarray(out[:, :, ch]), cv2.COLOR_GRAY2RGB)
+        return out, f"{fr.params[1]}  ·  σ ≈ {sd[ch]:.2f} (8-bit)", False
+    return out, f"σ ≈ R {sd[0]:.2f}  G {sd[1]:.2f}  B {sd[2]:.2f} (8-bit)", False
 
 
 def chk_hipass(fr, thr):
@@ -211,8 +236,8 @@ def chk_rgb(fr, thr):
 
 CHECKS = {"over": chk_over, "neg": chk_neg, "nan": chk_nan, "clamp": chk_clamp, "alpha": chk_alpha,
           "grain": chk_grain, "hipass": chk_hipass, "blacks": chk_blacks}
-SHEET = [("rgb", "RGB"), ("over", "OVERBRIGHTS"), ("neg", "NEGATIVES"), ("nan", "NAN / INF"), ("clamp", "CLAMPS"),
-         ("alpha", "ALPHA"), ("grain", "GRAIN"), ("hipass", "HI-PASS"), ("blacks", "BLACKS +4")]
+SHEET = [("rgb", "RGB"), ("over", "OVERBRIGHTS"), ("neg", "NEGATIVES"), ("grain", "GRAIN"), ("nan", "NAN / INF"),
+         ("alpha", "ALPHA"), ("clamp", "CLAMPS"), ("hipass", "HI-PASS"), ("blacks", "BLACKS +4")]
 
 
 def _qimage(out):
@@ -265,6 +290,56 @@ def _sheet(a, params, linear, to_u8, thr):
     img.setText("qc", "All checks  ·  " + ("  ·  ".join(parts) if parts else "no over / neg / NaN"))
     if parts:
         img.setText("qc_warn", "1")
+    return img
+
+
+def _label(p, x, y, label, size):
+    f = QtGui.QFont()
+    f.setPixelSize(size)
+    f.setBold(True)
+    p.setFont(f)
+    fm = QtGui.QFontMetrics(f)
+    pad = max(3, size // 4)
+    r = QtCore.QRectF(x, y, fm.horizontalAdvance(label) + 2 * pad, fm.height() + pad)
+    p.fillRect(r, QtGui.QColor(200, 200, 200, 225))
+    p.setPen(QtGui.QColor(10, 10, 10))
+    p.drawText(r, QtCore.Qt.AlignCenter, label)
+
+
+def layers_sheet(layers, w, h, params, linear, to_u8):
+    """LayerContactSheet: все слои EXR сеткой на кадре того же размера. layers = [(имя, numpy)]."""
+    if params[3]:
+        w, h = max(1, w // 2), max(1, h // 2)
+    n = max(1, len(layers))
+    cols = int(np.ceil(np.sqrt(n)))
+    rows = int(np.ceil(n / cols))
+    tw, th = max(1, w // cols), max(1, h // rows)
+    canvas = np.zeros((h, w, 3), np.uint8)
+    p0 = (params[0], "RGB", params[2], False)
+    for k, (_, a) in enumerate(layers):
+        if a.dtype.kind == "f":
+            a = np.nan_to_num(a, nan=0.0, posinf=1e6, neginf=-1e6)
+        small = cv2.resize(a, (tw, th), interpolation=cv2.INTER_AREA)
+        if small.ndim == 2:
+            small = small[:, :, None]
+        if small.shape[2] < 3:
+            small = np.repeat(small[:, :, :1], 3, axis=2)
+        out, _ = to_u8(np.ascontiguousarray(small[:, :, :3]), p0, linear)
+        y, x = (k // cols) * th, (k % cols) * tw
+        canvas[y:y + th, x:x + tw] = out if out.ndim == 3 else out[:, :, None]
+    img = _qimage(canvas)
+    p = QtGui.QPainter(img)
+    size = max(10, th // 14)
+    for k, (name, _) in enumerate(layers):
+        _label(p, (k % cols) * tw + 6, (k // cols) * th + 6, name, size)
+    p.setPen(QtGui.QPen(QtGui.QColor(0, 0, 0), 2))
+    for c in range(1, cols):
+        p.drawLine(c * tw, 0, c * tw, h)
+    for r in range(1, rows):
+        p.drawLine(0, r * th, w, r * th)
+    p.end()
+    names = [nm for nm, _ in layers]
+    img.setText("qc", f"EXR layers  ·  {len(names)}" + (": " + ", ".join(names) if len(names) <= 8 else ""))
     return img
 
 
